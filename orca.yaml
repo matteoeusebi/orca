@@ -2,3 +2,18 @@ scripts:
   setup: |
     node config/scripts/development/setup/run-internal-dev-setup.mjs
     pnpm install
+
+environmentRecipes:
+  - id: docker-ssh
+    name: Docker over SSH
+    description: One container per workspace on a Docker host you configure
+    create: ./config/docker/workspace-environment/docker-ssh.mjs create
+    suspend: ./config/docker/workspace-environment/docker-ssh.mjs suspend
+    resume: ./config/docker/workspace-environment/docker-ssh.mjs resume
+    destroy: ./config/docker/workspace-environment/docker-ssh.mjs destroy
+    timeoutSeconds:
+      create: 900
+      suspend: 120
+      resume: 300
+      destroy: 120
+    passEnv: [GH_TOKEN, GITHUB_TOKEN, GH_CONFIG_DIR, SSH_AUTH_SOCK, 'DOCKER_*', 'ORCA_DOCKER_SSH_*']
