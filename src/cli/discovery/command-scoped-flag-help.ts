@@ -136,7 +136,7 @@ const COMMAND_SCOPED_FLAG_HELP: Record<string, Record<string, string>> = {
   },
   'environment add': {
     name: '--name <name>          Local name for this server, used with --environment',
-    'pairing-code': '--pairing-code <code>  Pairing code for the server you want to save'
+    'pairing-code': '--pairing-code <code>  Server pairing code or - to read from stdin'
   },
   'environment update': {
     force: '--force                Restart over running terminals instead of deferring the update',

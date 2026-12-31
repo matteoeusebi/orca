@@ -10,13 +10,17 @@ export function log(message) {
   process.stderr.write(`[docker-ssh] ${message}\n`)
 }
 
-export function run(program, args, { input, allowFailure = false, inherit = false } = {}) {
+export function run(
+  program,
+  args,
+  { input, inputFd, outputFd, allowFailure = false, inherit = false } = {}
+) {
   const result = spawnSync(program, args, {
     input,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
     // stdout is reserved for the recipe result.
-    stdio: inherit ? ['inherit', 2, 2] : ['pipe', 'pipe', 'pipe']
+    stdio: inherit ? ['inherit', 2, 2] : [inputFd ?? 'pipe', outputFd ?? 'pipe', 'pipe']
   })
   if (result.error && !allowFailure) {
     throw new Error(`Could not run ${program}: ${result.error.message}`)
@@ -39,7 +43,7 @@ export function saveConfig(config) {
 }
 
 /** The Docker host is always named explicitly, so a desktop's own daemon is never used by accident. */
-export function connectDockerHost() {
+export function connectDockerHost({ rootless = false } = {}) {
   const saved = existsSync(CONFIG_FILE) ? JSON.parse(readFileSync(CONFIG_FILE, 'utf8')) : {}
   const sshHost = process.env.ORCA_DOCKER_SSH_HOST || saved.sshHost || ''
   const daemon = process.env.ORCA_DOCKER_SSH_DAEMON || saved.daemon || ''
@@ -50,6 +54,21 @@ export function connectDockerHost() {
   }
   if (sshHost.startsWith('-')) {
     throw new Error(`Invalid SSH host: ${sshHost}`)
+  }
+  if (rootless) {
+    if (process.platform !== 'linux' || sshHost || process.env.DOCKER_HOST) {
+      throw new Error('Workers require a local Linux rootless context.')
+    }
+    const endpoint = run('docker', [
+      'context',
+      'inspect',
+      'rootless',
+      '--format',
+      '{{.Endpoints.docker.Host}}'
+    ]).stdout
+    if (endpoint !== `unix:///run/user/${process.getuid()}/docker.sock`) {
+      throw new Error('Expected the current user’s local rootless Docker socket.')
+    }
   }
   const onHost = (program, args, options = {}) =>
     sshHost
@@ -65,7 +84,14 @@ export function connectDockerHost() {
           options
         )
       : run(program, args, options)
-  const docker = (args, options) => onHost('docker', args, options)
+  const docker = (args, options) =>
+    onHost('docker', rootless ? ['--context', 'rootless', ...args] : args, options)
+  if (rootless) {
+    const security = JSON.parse(docker(['info', '--format', '{{json .SecurityOptions}}']).stdout)
+    if (!security.includes('name=rootless')) {
+      throw new Error('Expected a rootless Docker daemon.')
+    }
+  }
 
   const actual = docker(['info', '--format', '{{.Name}}']).stdout
   if (actual !== daemon) {

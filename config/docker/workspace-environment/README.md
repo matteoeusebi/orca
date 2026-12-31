@@ -22,3 +22,9 @@ cd config/docker/workspace-environment
 - To change the 12 GB and 6 CPU limits, add `"limits": { "memory": "8g", "cpus": "4" }` to
   `docker-ssh.json`.
 - The clone is unauthenticated, so the repo must be public. Windows desktops are not supported.
+
+## New bot workers on a headless Linux server
+
+Use [the rootless worker launcher](WORKERS.md) for a dedicated environment per new task.
+It shares the Docker host checks and tool image with this recipe. The desktop `auth` step and
+the GitHub token handling above apply only to `docker-ssh.mjs`.

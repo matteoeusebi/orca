@@ -1,0 +1,327 @@
+#!/usr/bin/env node
+import { randomUUID } from 'node:crypto'
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs'
+import { join } from 'node:path'
+import { parseArgs } from 'node:util'
+import { CONFIG_DIR, connectDockerHost, log, run } from './docker-host.mjs'
+
+const ROOT = '/home/node/project'
+const DIR = join(CONFIG_DIR, 'workers')
+const LABEL = 'orca.worker.instance'
+const cli = process.env.ORCA_CLI_COMMAND
+
+function orca(args, input) {
+  const result = run(cli, [...args, '--json'], { input, allowFailure: true })
+  if (args[1] === 'worker-start' && result.stdout) {
+    const receipt = JSON.parse(result.stdout).result
+    if (receipt?.dispatchId) {
+      process.exitCode = result.code
+      return receipt
+    }
+  }
+  if (result.code !== 0) {
+    if (input) {
+      throw new Error(
+        'Pairing failed. Use an Orca CLI supporting environment add --pairing-code -.'
+      )
+    }
+    throw new Error(result.stdout || result.stderr || 'Orca command failed.')
+  }
+  return JSON.parse(result.stdout).result
+}
+
+function withFile(path, mode, action) {
+  const fd = openSync(path, mode, 0o600)
+  try {
+    return action(fd)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function create(docker, project) {
+  const config = JSON.parse(readFileSync(join(DIR, 'config.json'), 'utf8'))
+  if (!/^[\w-]+$/.test(project) || !Object.hasOwn(config.projects, project)) {
+    throw new Error('Project not enabled for Docker workers.')
+  }
+  const branch = config.projects[project]
+  if (typeof branch !== 'string' || !/^[\w][\w./-]*$/.test(branch)) {
+    throw new Error('Invalid branch.')
+  }
+  const bundle = join(DIR, `${project}.bundle`)
+  const runtime = join(DIR, 'orcad.tar')
+  if (!existsSync(bundle) || !existsSync(runtime)) {
+    throw new Error('Missing approved bundle or orcad.tar.')
+  }
+  const tag = config.image ?? 'worker-base'
+  if (!['worker-base', 'base'].includes(tag)) {
+    throw new Error('Unsupported worker image.')
+  }
+  const [image] = JSON.parse(docker(['image', 'inspect', `orca-workspace-env:${tag}`]).stdout)
+  if (
+    image.Id !== config.baseId ||
+    image.Config.Volumes ||
+    image.RepoTags.some((tag) => tag.endsWith(':authenticated'))
+  ) {
+    throw new Error('Expected the pinned, unauthenticated base without volumes.')
+  }
+  const id = randomUUID()
+  const name = `orca-worker-${id}`
+  const dir = join(DIR, id)
+  mkdirSync(dir, { mode: 0o700 })
+  log(`Worker ${id} for ${project}`)
+  const container = docker([
+    'create',
+    '--name',
+    name,
+    '--label',
+    `${LABEL}=${id}`,
+    '--pull=never',
+    '--init',
+    '--user',
+    'node',
+    '--read-only',
+    '--cap-drop=ALL',
+    '--security-opt=no-new-privileges',
+    '--memory=4g',
+    '--memory-swap=4g',
+    '--cpus=2',
+    '--pids-limit=512',
+    '--log-driver=none',
+    '--tmpfs',
+    '/home/node:rw,exec,nosuid,nodev,size=2g,uid=1000,gid=1000,mode=700',
+    '--tmpfs',
+    '/tmp:rw,exec,nosuid,nodev,size=256m,mode=1777',
+    '--shm-size=64m',
+    '-p',
+    '127.0.0.1::6768',
+    '-e',
+    'ORCA_BACKGROUND_LAUNCH=1',
+    '-e',
+    'ORCA_USER_DATA=/home/node/.orca',
+    '--entrypoint',
+    'sh',
+    image.Id,
+    '-ec',
+    `umask 077
+    while [ ! -s port ]; do sleep 0.2; done
+    exec node runtime/slot/orcad.js --bind 0.0.0.0 --refuse-public --port 6768 --pairing-address "127.0.0.1:$(cat port)" --project-root ${ROOT} --recipe-json >ready 2>startup.log`
+  ]).stdout
+  let environment
+  try {
+    writeFileSync(join(dir, 'container'), container)
+    docker(['start', container])
+    const exec = (args, options) => docker(['exec', '-i', container, ...args], options)
+    exec([
+      'sh',
+      '-ec',
+      `
+      test "$(cat /sys/fs/cgroup/memory.max)" = 4294967296
+      test "$(cat /sys/fs/cgroup/cpu.max)" = "200000 100000"
+      test "$(cat /sys/fs/cgroup/pids.max)" = 512
+      mkdir runtime
+    `
+    ])
+    withFile(runtime, 'r', (inputFd) => exec(['tar', '-xf', '-', '-C', 'runtime'], { inputFd }))
+    withFile(bundle, 'r', (inputFd) => exec(['sh', '-ec', 'cat > source.bundle'], { inputFd }))
+    exec(['git', 'clone', '--single-branch', '--branch', branch, 'source.bundle', ROOT])
+    const endpoint = docker(['port', container, '6768/tcp']).stdout
+    const port = /^127\.0\.0\.1:(\d+)$/.exec(endpoint)?.[1]
+    if (!port) {
+      throw new Error('Expected a loopback-only port.')
+    }
+    exec(['sh', '-ec', 'cat >port'], { input: port })
+    const ready = exec([
+      'sh',
+      '-ec',
+      "timeout 30 sh -c 'until [ -s ready ]; do sleep 0.2; done'; cat ready; rm ready"
+    ])
+    let pairingCode
+    try {
+      pairingCode = JSON.parse(ready.stdout).pairingCode
+    } catch {
+      throw new Error('Invalid runtime readiness response.')
+    }
+    if (!pairingCode) {
+      throw new Error('Runtime did not offer pairing.')
+    }
+    environment = orca(['environment', 'add', '--name', name, '--pairing-code', '-'], pairingCode)
+      .environment.id
+    writeFileSync(join(dir, 'environment'), environment)
+    const { repo } = orca(['repo', 'add', '--environment', environment, '--path', ROOT])
+    writeFileSync(join(dir, 'repo'), repo.id)
+    return { id, project, container, environment, repo: repo.id }
+  } catch (error) {
+    try {
+      if (environment) {
+        orca(['environment', 'rm', '--environment', environment])
+      }
+    } finally {
+      docker(['rm', '-f', container])
+    }
+    throw error
+  }
+}
+
+function operate(docker, command, id, values) {
+  if (!/^[a-f0-9-]{36}$/.test(id)) {
+    throw new Error('Expected worker UUID.')
+  }
+  const dir = join(DIR, id)
+  const lock = join(dir, 'busy')
+  mkdirSync(lock)
+  try {
+    return operateLocked(docker, command, id, values, dir)
+  } finally {
+    rmdirSync(lock)
+  }
+}
+
+function operateLocked(docker, command, id, values, dir) {
+  const read = (key) => readFileSync(join(dir, key), 'utf8')
+  const container = read('container')
+  const [info] = JSON.parse(docker(['container', 'inspect', container]).stdout)
+  if (
+    info.Id !== container ||
+    info.Config.Labels?.[LABEL] !== id ||
+    info.Name !== `/orca-worker-${id}`
+  ) {
+    throw new Error('Worker ownership mismatch.')
+  }
+  const environment = read('environment')
+  if (command === 'suspend' || command === 'resume') {
+    docker([command === 'suspend' ? 'pause' : 'unpause', container])
+    return { id, command }
+  }
+  const saved = orca(['environment', 'show', '--environment', environment]).environment
+  if (saved.id !== environment || saved.name !== `orca-worker-${id}`) {
+    throw new Error('Pairing ownership mismatch.')
+  }
+  if (command === 'start') {
+    const { agent, task, from } = values
+    if (!['codex', 'claude'].includes(agent) || !task || !from) {
+      throw new Error('Pass --agent codex|claude --task <id> --from <handle>.')
+    }
+    const status = agent === 'codex' ? ['codex', 'login', 'status'] : ['claude', 'auth', 'status']
+    if (docker(['exec', container, ...status], { allowFailure: true }).code !== 0) {
+      throw new Error('Sign in with a dedicated worker account first.')
+    }
+    writeFileSync(join(dir, 'task'), task, { flag: 'wx' })
+    const receipt = orca([
+      'orchestration',
+      'worker-start',
+      '--environment',
+      'local',
+      '--from',
+      from,
+      '--task',
+      task,
+      '--agent',
+      agent,
+      '--on',
+      environment,
+      '--worktree',
+      'new-top-level',
+      '--repo',
+      `id:${read('repo')}`,
+      '--setup',
+      'skip'
+    ])
+    writeFileSync(join(dir, 'dispatch'), receipt.dispatchId)
+    return receipt
+  }
+  if (command !== 'destroy' || !values.saved) {
+    throw new Error('After saving all work and closing the worker, use destroy <uuid> --saved.')
+  }
+  if (existsSync(join(dir, 'task'))) {
+    if (!existsSync(join(dir, 'dispatch'))) {
+      throw new Error('Unconfirmed launch. Reconcile this task with worker-list before cleanup.')
+    }
+    const worker = orca([
+      'orchestration',
+      'worker-show',
+      '--environment',
+      'local',
+      '--dispatch',
+      read('dispatch')
+    ])
+    if (
+      worker.taskId !== read('task') ||
+      worker.followedBy ||
+      worker.handedOnTo ||
+      !['succeeded', 'failed', 'stopped'].includes(worker.state)
+    ) {
+      throw new Error('Worker has not settled.')
+    }
+  }
+  const backup = join(dir, `${randomUUID()}.bundle`)
+  withFile(backup, 'wx', (outputFd) => {
+    try {
+      docker(
+        [
+          'exec',
+          '-w',
+          ROOT,
+          container,
+          'bash',
+          '-ec',
+          `
+    git worktree list --porcelain -z > /tmp/trees
+    while IFS= read -r -d '' row; do
+      if [[ $row == 'worktree '* ]]; then
+        path=\${row#worktree }
+        git -C "$path" symbolic-ref -q HEAD >/dev/null
+        changes=$(git -C "$path" status --porcelain)
+        if [[ -n $changes ]]; then echo "Save changes in $path first" >&2; exit 1; fi
+      fi
+    done < /tmp/trees
+    git bundle create - --all
+  `
+        ],
+        { outputFd }
+      )
+    } catch (error) {
+      unlinkSync(backup)
+      throw error
+    }
+  })
+  if (!run('git', ['bundle', 'list-heads', backup]).stdout.includes(' refs/heads/')) {
+    throw new Error('Missing branch in saved bundle.')
+  }
+  orca(['environment', 'rm', '--environment', environment])
+  docker(['rm', '-f', container])
+  return { id, backup }
+}
+
+try {
+  const { positionals, values } = parseArgs({
+    allowPositionals: true,
+    options: {
+      from: { type: 'string' },
+      task: { type: 'string' },
+      agent: { type: 'string' },
+      saved: { type: 'boolean' }
+    }
+  })
+  if (!cli || positionals.length !== 2) {
+    throw new Error(
+      'Set ORCA_CLI_COMMAND and pass create <project> or start|suspend|resume|destroy <uuid>.'
+    )
+  }
+  const [command, key] = positionals
+  const { docker } = connectDockerHost({ rootless: true })
+  const result = command === 'create' ? create(docker, key) : operate(docker, command, key, values)
+  console.log(JSON.stringify(result))
+} catch (error) {
+  log(error.message)
+  process.exitCode = 1
+}
