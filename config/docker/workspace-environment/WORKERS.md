@@ -7,8 +7,8 @@ Existing workers, project hooks, desktop Docker SSH and ordinary worker starts s
 
 ## Prepare the server
 
-Keep `docker-worker.mjs`, `docker-host.mjs` and `worker-recovery.mjs` together from the same
-trusted revision. Set an absolute `ORCA_CLI_COMMAND` for the coordinator's profile.
+Keep `docker-worker.mjs`, `docker-host.mjs`, `worker-project.mjs` and `worker-recovery.mjs`
+together from the same trusted revision. Set an absolute `ORCA_CLI_COMMAND` for the coordinator's profile.
 The CLI must accept `environment add --pairing-code -` (stdin) and the server must
 support paired workers. The pairing code stays out of argv. An old CLI fails at pairing.
 Use the local `rootless` context with cgroup v2, the user's standard Docker socket and the
@@ -52,6 +52,58 @@ history. A branch bundle includes its ancestors. Never package a live checkout, 
 data or private configuration. For a folder workspace prepare a standalone sanitized Git
 fixture first. Keep sensitive project names and the allowlist outside source control.
 
+## Prepare a separate project for a bot
+
+The branch string above retains the original behavior. For an isolated project, give the
+bot its own private `XDG_CONFIG_HOME` and a single object entry in `$dir/config.json`.
+Keep the coordinator, approvals, receipts and bundles separate for each project.
+
+```json
+{
+  "baseId": "sha256:<reviewed image ID>",
+  "image": "worker-base",
+  "projects": {
+    "example": {
+      "branch": "main",
+      "enabled": false,
+      "agent": null,
+      "size": "small",
+      "cliSha256": "<approved CLI digest>",
+      "runtimeSha256": "<approved release digest>",
+      "bundleSha256": null
+    }
+  }
+}
+```
+
+Use lowercase 64-digit SHA-256 values without a prefix for the three files. The bundle
+pin can be null during preparation. A disabled project may pin a candidate for validation
+before owner review. Set `ORCA_USER_DATA_PATH`
+to the absolute `$dir/coordinator` path. Provision a dedicated coordinator there separately
+with a private directory (mode 0700, no symlinks). Its bot must own the task and handle.
+Unset any inherited remote selectors, pairing codes and conflicting `ORCA_USER_DATA`.
+Use a clean launch environment. Directories under one Unix account separate state but
+do not isolate mutually untrusted operators.
+
+Run `./docker-worker.mjs validate example` from the launcher directory. This inspects the
+local rootless host, pinned image, file hashes, branch and profile directory without
+starting a container, contacting Orca or signing in. Exit 2 lists blockers in JSON.
+Exit 1 indicates an invalid configuration or host failure. Exit 0 covers static preflight
+only. Check coordinator reachability, available resources, toolchain and account separately.
+
+| Size                   | CPUs | RAM and swap cap |  Home | Temporary | Processes |
+| ---------------------- | ---: | ---------------: | ----: | --------: | --------: |
+| small                  |    1 |            2 GiB | 1 GiB |   128 MiB |       256 |
+| standard (also legacy) |    2 |            4 GiB | 2 GiB |   256 MiB |       512 |
+
+Both sizes allow 64 MiB shared memory. The caps apply per container. Check aggregate
+capacity before allowing simultaneous launches. Use independently authorized accounts.
+After approval, select `codex` or `claude`, pin the bundle digest, set `enabled` to true,
+and validate again. Use the same profile for the commands below. The launcher checks
+the transferred bytes before extraction and binds the container to its configuration.
+Changing the configuration blocks start, resume and recovery under the changed settings.
+Keep the original CLI and coordinator available to save work before rotating approvals.
+
 ## Run one task
 
 From this directory on the coordinator server, run `./docker-worker.mjs create example`.
@@ -81,7 +133,7 @@ requests a new top-level worktree and skips setup. Never retry an uncertain star
 `orchestration worker-list` and `worker-show` from the owner. Reconcile any missing dispatch
 receipt before cleanup. Do not send follow-ups to a workspace scheduled for disposal.
 
-The read-only container runs as node with two CPUs, 4 GiB memory, 512 processes, 2 GiB home,
+The standard read-only container runs as node with two CPUs, 4 GiB memory, 512 processes, 2 GiB home,
 256 MiB temporary space and 64 MiB shared memory. Writable storage is memory-backed and
 counts against the memory cap. Pause preserves it. A stop, crash or reboot can lose it.
 Checkpoint important changes independently throughout the task.

@@ -13,11 +13,18 @@ import {
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { CONFIG_DIR, connectDockerHost, log, run } from './docker-host.mjs'
+import {
+  inspectInputs,
+  profileBlockers,
+  projectSettings,
+  requireApproval
+} from './worker-project.mjs'
 import { prepareRecovery } from './worker-recovery.mjs'
 
 const ROOT = '/home/node/project'
 const DIR = join(CONFIG_DIR, 'workers')
 const LABEL = 'orca.worker.instance'
+const APPROVAL = 'orca.worker.approval'
 const cli = process.env.ORCA_CLI_COMMAND
 
 function orca(args, input) {
@@ -49,20 +56,7 @@ function withFile(path, mode, action) {
   }
 }
 
-function create(docker, project, recovery) {
-  const config = JSON.parse(readFileSync(join(DIR, 'config.json'), 'utf8'))
-  if (!/^[\w-]+$/.test(project) || !Object.hasOwn(config.projects, project)) {
-    throw new Error('Project not enabled for Docker workers.')
-  }
-  const branch = recovery?.branch ?? config.projects[project]
-  if (typeof branch !== 'string' || !/^[\w][\w./-]*$/.test(branch)) {
-    throw new Error('Invalid branch.')
-  }
-  const bundle = recovery?.bundle ?? join(DIR, `${project}.bundle`)
-  const runtime = join(DIR, 'orcad.tar')
-  if (!existsSync(bundle) || !existsSync(runtime)) {
-    throw new Error('Missing approved bundle or orcad.tar.')
-  }
+function inspectImage(docker, config) {
   const tag = config.image ?? 'worker-base'
   if (!['worker-base', 'base'].includes(tag)) {
     throw new Error('Unsupported worker image.')
@@ -75,6 +69,31 @@ function create(docker, project, recovery) {
   ) {
     throw new Error('Expected the pinned, unauthenticated base without volumes.')
   }
+  return image.Id
+}
+
+function create(docker, project, recovery) {
+  const settings = projectSettings(DIR, project)
+  const { config, limits, policy } = settings
+  requireApproval(DIR, settings, cli)
+  const branch = recovery?.branch ?? settings.branch
+  if (typeof branch !== 'string' || !/^[\w][\w./-]*$/.test(branch)) {
+    throw new Error('Invalid branch.')
+  }
+  const bundle = recovery?.bundle ?? join(DIR, `${project}.bundle`)
+  const runtime = join(DIR, 'orcad.tar')
+  if (!existsSync(bundle) || !existsSync(runtime)) {
+    throw new Error('Missing approved bundle or orcad.tar.')
+  }
+  if (
+    policy &&
+    recovery &&
+    (recovery.runtimeHash !== policy.runtimeSha256 ||
+      (!recovery.bundle && recovery.bundleHash !== policy.bundleSha256))
+  ) {
+    throw new Error('Recovery inputs conflict with project approval.')
+  }
+  const imageId = inspectImage(docker, config)
   const id = randomUUID()
   const name = `orca-worker-${id}`
   const dir = join(DIR, id)
@@ -87,6 +106,7 @@ function create(docker, project, recovery) {
     '--label',
     `${LABEL}=${id}`,
     ...(recovery ? ['--label', recovery.label] : []),
+    ...(policy ? ['--label', `${APPROVAL}=${settings.fingerprint}`] : []),
     '--pull=never',
     '--init',
     '--user',
@@ -94,15 +114,15 @@ function create(docker, project, recovery) {
     '--read-only',
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
-    '--memory=4g',
-    '--memory-swap=4g',
-    '--cpus=2',
-    '--pids-limit=512',
+    `--memory=${limits.memoryGiB}g`,
+    `--memory-swap=${limits.memoryGiB}g`,
+    `--cpus=${limits.cpus}`,
+    `--pids-limit=${limits.pids}`,
     '--log-driver=none',
     '--tmpfs',
-    '/home/node:rw,exec,nosuid,nodev,size=2g,uid=1000,gid=1000,mode=700',
+    `/home/node:rw,exec,nosuid,nodev,size=${limits.homeMiB}m,uid=1000,gid=1000,mode=700`,
     '--tmpfs',
-    '/tmp:rw,exec,nosuid,nodev,size=256m,mode=1777',
+    `/tmp:rw,exec,nosuid,nodev,size=${limits.tmpMiB}m,mode=1777`,
     '--shm-size=64m',
     '-p',
     '127.0.0.1::6768',
@@ -112,7 +132,7 @@ function create(docker, project, recovery) {
     'ORCA_USER_DATA=/home/node/.orca',
     '--entrypoint',
     'sh',
-    image.Id,
+    imageId,
     '-ec',
     `umask 077
     while [ ! -s port ]; do sleep 0.2; done
@@ -128,17 +148,17 @@ function create(docker, project, recovery) {
       'sh',
       '-ec',
       `
-      test "$(cat /sys/fs/cgroup/memory.max)" = 4294967296
-      test "$(cat /sys/fs/cgroup/cpu.max)" = "200000 100000"
-      test "$(cat /sys/fs/cgroup/pids.max)" = 512
+      test "$(cat /sys/fs/cgroup/memory.max)" = ${limits.memoryGiB * 1024 ** 3}
+      test "$(cat /sys/fs/cgroup/cpu.max)" = "${limits.cpus * 100000} 100000"
+      test "$(cat /sys/fs/cgroup/pids.max)" = ${limits.pids}
       mkdir runtime
     `
     ])
     withFile(bundle, 'r', (inputFd) => exec(['sh', '-ec', 'cat > source.bundle'], { inputFd }))
-    if (recovery) {
+    if (recovery || policy) {
       withFile(runtime, 'r', (inputFd) => exec(['sh', '-ec', 'cat > release.tar'], { inputFd }))
       const hashes = exec(['sha256sum', '--check', '--strict', '-'], {
-        input: `${recovery.runtimeHash}  release.tar\n${recovery.bundleHash}  source.bundle\n`,
+        input: `${recovery?.runtimeHash ?? policy.runtimeSha256}  release.tar\n${recovery?.bundleHash ?? policy.bundleSha256}  source.bundle\n`,
         allowFailure: true
       })
       if (hashes.code !== 0) {
@@ -247,6 +267,21 @@ function operateLocked(docker, command, id, values, dir) {
     throw new Error(`Expected worker state ${expected}, found ${info.State.Status}.`)
   }
   const environment = read('environment')
+  const approval = info.Config.Labels[APPROVAL]
+  if (approval !== undefined) {
+    const settings = projectSettings(DIR, read('project'))
+    if (['start', 'resume', 'recover'].includes(command)) {
+      if (settings.fingerprint !== approval) {
+        throw new Error('Project approval changed since creation.')
+      }
+      requireApproval(DIR, settings, cli, values.agent)
+    } else if (
+      command !== 'suspend' &&
+      (!settings.policy || profileBlockers(DIR, settings.policy, cli).length)
+    ) {
+      throw new Error('Verify the dedicated coordinator and CLI before continuing.')
+    }
+  }
   if (command === 'suspend' || command === 'resume') {
     docker([command === 'suspend' ? 'pause' : 'unpause', container])
     return { id, command }
@@ -387,15 +422,26 @@ try {
       'queue-reviewed': { type: 'boolean' }
     }
   })
-  if (!cli || positionals.length !== 2) {
+  if ((!cli && positionals[0] !== 'validate') || positionals.length !== 2) {
     throw new Error(
-      'Set ORCA_CLI_COMMAND and pass create <project> or start|suspend|resume|checkpoint|recover|destroy <uuid>.'
+      'Set ORCA_CLI_COMMAND and pass validate|create <project> or start|suspend|resume|checkpoint|recover|destroy <uuid>.'
     )
   }
   const [command, key] = positionals
   const { docker } = connectDockerHost({ rootless: true })
-  const result = command === 'create' ? create(docker, key) : operate(docker, command, key, values)
-  console.log(JSON.stringify(result))
+  if (command === 'validate') {
+    const settings = projectSettings(DIR, key)
+    inspectImage(docker, settings.config)
+    const result = inspectInputs(DIR, settings, cli)
+    console.log(JSON.stringify(result))
+    if (result.blockers.length) {
+      process.exitCode = 2
+    }
+  } else {
+    const result =
+      command === 'create' ? create(docker, key) : operate(docker, command, key, values)
+    console.log(JSON.stringify(result))
+  }
 } catch (error) {
   log(error.message)
   process.exitCode = 1
