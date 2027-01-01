@@ -63,7 +63,7 @@ function matches(path, hash) {
   )
 }
 
-export function profileBlockers(dir, policy, cli) {
+function profileBlockers(dir, policy, cli) {
   const blockers = []
   const profile = join(dir, 'coordinator')
   if (
@@ -143,5 +143,20 @@ export function requireApproval(dir, settings, cli, agent) {
     throw new Error(
       'Project is disabled or not approved for this launch. Check validate and the selected agent.'
     )
+  }
+}
+
+export function verifyOperation(dir, project, cli, command, agent, approval) {
+  const settings = projectSettings(dir, project)
+  if (['start', 'resume', 'recover'].includes(command)) {
+    if (settings.fingerprint !== approval) {
+      throw new Error('Project approval changed since creation.')
+    }
+    requireApproval(dir, settings, cli, agent)
+  } else if (
+    command !== 'suspend' &&
+    (!settings.policy || profileBlockers(dir, settings.policy, cli).length)
+  ) {
+    throw new Error('Verify the dedicated coordinator and CLI before continuing.')
   }
 }

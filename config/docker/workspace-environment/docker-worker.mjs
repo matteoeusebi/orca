@@ -15,7 +15,7 @@ import { parseArgs } from 'node:util'
 import { CONFIG_DIR, connectDockerHost, log, run } from './docker-host.mjs'
 import {
   inspectInputs,
-  profileBlockers,
+  verifyOperation,
   projectSettings,
   requireApproval
 } from './worker-project.mjs'
@@ -267,20 +267,8 @@ function operateLocked(docker, command, id, values, dir) {
     throw new Error(`Expected worker state ${expected}, found ${info.State.Status}.`)
   }
   const environment = read('environment')
-  const approval = info.Config.Labels[APPROVAL]
-  if (approval !== undefined) {
-    const settings = projectSettings(DIR, read('project'))
-    if (['start', 'resume', 'recover'].includes(command)) {
-      if (settings.fingerprint !== approval) {
-        throw new Error('Project approval changed since creation.')
-      }
-      requireApproval(DIR, settings, cli, values.agent)
-    } else if (
-      command !== 'suspend' &&
-      (!settings.policy || profileBlockers(DIR, settings.policy, cli).length)
-    ) {
-      throw new Error('Verify the dedicated coordinator and CLI before continuing.')
-    }
+  if (info.Config.Labels[APPROVAL] !== undefined) {
+    verifyOperation(DIR, read('project'), cli, command, values.agent, info.Config.Labels[APPROVAL])
   }
   if (command === 'suspend' || command === 'resume') {
     docker([command === 'suspend' ? 'pause' : 'unpause', container])
