@@ -13,6 +13,7 @@ import {
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { CONFIG_DIR, connectDockerHost, log, run } from './docker-host.mjs'
+import { prepareRecovery } from './worker-recovery.mjs'
 
 const ROOT = '/home/node/project'
 const DIR = join(CONFIG_DIR, 'workers')
@@ -48,16 +49,16 @@ function withFile(path, mode, action) {
   }
 }
 
-function create(docker, project) {
+function create(docker, project, recovery) {
   const config = JSON.parse(readFileSync(join(DIR, 'config.json'), 'utf8'))
   if (!/^[\w-]+$/.test(project) || !Object.hasOwn(config.projects, project)) {
     throw new Error('Project not enabled for Docker workers.')
   }
-  const branch = config.projects[project]
+  const branch = recovery?.branch ?? config.projects[project]
   if (typeof branch !== 'string' || !/^[\w][\w./-]*$/.test(branch)) {
     throw new Error('Invalid branch.')
   }
-  const bundle = join(DIR, `${project}.bundle`)
+  const bundle = recovery?.bundle ?? join(DIR, `${project}.bundle`)
   const runtime = join(DIR, 'orcad.tar')
   if (!existsSync(bundle) || !existsSync(runtime)) {
     throw new Error('Missing approved bundle or orcad.tar.')
@@ -85,6 +86,7 @@ function create(docker, project) {
     name,
     '--label',
     `${LABEL}=${id}`,
+    ...(recovery ? ['--label', recovery.label] : []),
     '--pull=never',
     '--init',
     '--user',
@@ -119,6 +121,7 @@ function create(docker, project) {
   let environment
   try {
     writeFileSync(join(dir, 'container'), container)
+    writeFileSync(join(dir, 'project'), project)
     docker(['start', container])
     const exec = (args, options) => docker(['exec', '-i', container, ...args], options)
     exec([
@@ -131,9 +134,46 @@ function create(docker, project) {
       mkdir runtime
     `
     ])
-    withFile(runtime, 'r', (inputFd) => exec(['tar', '-xf', '-', '-C', 'runtime'], { inputFd }))
     withFile(bundle, 'r', (inputFd) => exec(['sh', '-ec', 'cat > source.bundle'], { inputFd }))
-    exec(['git', 'clone', '--single-branch', '--branch', branch, 'source.bundle', ROOT])
+    if (recovery) {
+      withFile(runtime, 'r', (inputFd) => exec(['sh', '-ec', 'cat > release.tar'], { inputFd }))
+      const hashes = exec(['sha256sum', '--check', '--strict', '-'], {
+        input: `${recovery.runtimeHash}  release.tar\n${recovery.bundleHash}  source.bundle\n`,
+        allowFailure: true
+      })
+      if (hashes.code !== 0) {
+        throw new Error('Runtime or bundle digest mismatch.')
+      }
+      if (
+        exec(
+          [
+            'sh',
+            '-ec',
+            'tar -xf release.tar -C runtime && test -s runtime/slot/orcad.js && rm release.tar'
+          ],
+          { allowFailure: true }
+        ).code !== 0
+      ) {
+        throw new Error('Invalid runtime archive.')
+      }
+      exec(['git', 'init', ROOT])
+      const git = (...args) => exec(['git', '-C', ROOT, ...args])
+      if (
+        exec(['git', '-C', ROOT, 'bundle', 'verify', '../source.bundle'], { allowFailure: true })
+          .code !== 0
+      ) {
+        throw new Error('Invalid or incomplete Git bundle.')
+      }
+      git('remote', 'add', 'origin', '/home/node/source.bundle')
+      git('fetch', '--tags', '--update-head-ok', 'origin', 'refs/heads/*:refs/heads/*')
+      git('fsck', '--strict')
+      git('show-ref', '--verify', `refs/heads/${branch}`)
+      git('checkout', '--force', branch)
+      git('branch', '--set-upstream-to', `origin/${branch}`, branch)
+    } else {
+      withFile(runtime, 'r', (inputFd) => exec(['tar', '-xf', '-', '-C', 'runtime'], { inputFd }))
+      exec(['git', 'clone', '--single-branch', '--branch', branch, 'source.bundle', ROOT])
+    }
     const endpoint = docker(['port', container, '6768/tcp']).stdout
     const port = /^127\.0\.0\.1:(\d+)$/.exec(endpoint)?.[1]
     if (!port) {
@@ -159,7 +199,7 @@ function create(docker, project) {
     writeFileSync(join(dir, 'environment'), environment)
     const { repo } = orca(['repo', 'add', '--environment', environment, '--path', ROOT])
     writeFileSync(join(dir, 'repo'), repo.id)
-    return { id, project, container, environment, repo: repo.id }
+    return { id, project, container, environment, repo: repo.id, branch }
   } catch (error) {
     try {
       if (environment) {
@@ -197,6 +237,15 @@ function operateLocked(docker, command, id, values, dir) {
   ) {
     throw new Error('Worker ownership mismatch.')
   }
+  const expected = command === 'recover' ? 'exited' : command === 'resume' ? 'paused' : 'running'
+  if (info.State.Status !== expected) {
+    if (info.State.Status === 'exited') {
+      throw new Error(
+        'Exited worker lost its tmpfs. Use recover with verified inputs, never restart it.'
+      )
+    }
+    throw new Error(`Expected worker state ${expected}, found ${info.State.Status}.`)
+  }
   const environment = read('environment')
   if (command === 'suspend' || command === 'resume') {
     docker([command === 'suspend' ? 'pause' : 'unpause', container])
@@ -205,6 +254,15 @@ function operateLocked(docker, command, id, values, dir) {
   const saved = orca(['environment', 'show', '--environment', environment]).environment
   if (saved.id !== environment || saved.name !== `orca-worker-${id}`) {
     throw new Error('Pairing ownership mismatch.')
+  }
+  if (command === 'recover') {
+    if (values.from || values.task || values.agent) {
+      throw new Error('Recovery cannot start tasks.')
+    }
+    const recovery = prepareRecovery({ docker, orca, id, dir, values })
+    const replacement = create(docker, recovery.project, recovery)
+    writeFileSync(join(dir, 'replacement'), replacement.id, { flag: 'wx' })
+    return { ...replacement, replaces: id, loginRequired: true }
   }
   if (command === 'start') {
     const { agent, task, from } = values
@@ -239,10 +297,10 @@ function operateLocked(docker, command, id, values, dir) {
     writeFileSync(join(dir, 'dispatch'), receipt.dispatchId)
     return receipt
   }
-  if (command !== 'destroy' || !values.saved) {
+  if (command !== 'checkpoint' && (command !== 'destroy' || !values.saved)) {
     throw new Error('After saving all work and closing the worker, use destroy <uuid> --saved.')
   }
-  if (existsSync(join(dir, 'task'))) {
+  if (command === 'destroy' && existsSync(join(dir, 'task'))) {
     if (!existsSync(join(dir, 'dispatch'))) {
       throw new Error('Unconfirmed launch. Reconcile this task with worker-list before cleanup.')
     }
@@ -297,6 +355,17 @@ function operateLocked(docker, command, id, values, dir) {
   if (!run('git', ['bundle', 'list-heads', backup]).stdout.includes(' refs/heads/')) {
     throw new Error('Missing branch in saved bundle.')
   }
+  if (command === 'checkpoint') {
+    return {
+      id,
+      backup,
+      sha256: withFile(
+        backup,
+        'r',
+        (inputFd) => run('sha256sum', [], { inputFd }).stdout.split(' ')[0]
+      )
+    }
+  }
   orca(['environment', 'rm', '--environment', environment])
   docker(['rm', '-f', container])
   return { id, backup }
@@ -309,12 +378,18 @@ try {
       from: { type: 'string' },
       task: { type: 'string' },
       agent: { type: 'string' },
-      saved: { type: 'boolean' }
+      saved: { type: 'boolean' },
+      project: { type: 'string' },
+      checkpoint: { type: 'string' },
+      branch: { type: 'string' },
+      'runtime-sha256': { type: 'string' },
+      'bundle-sha256': { type: 'string' },
+      'queue-reviewed': { type: 'boolean' }
     }
   })
   if (!cli || positionals.length !== 2) {
     throw new Error(
-      'Set ORCA_CLI_COMMAND and pass create <project> or start|suspend|resume|destroy <uuid>.'
+      'Set ORCA_CLI_COMMAND and pass create <project> or start|suspend|resume|checkpoint|recover|destroy <uuid>.'
     )
   }
   const [command, key] = positionals

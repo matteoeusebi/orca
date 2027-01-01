@@ -7,8 +7,9 @@ Existing workers, project hooks, desktop Docker SSH and ordinary worker starts s
 
 ## Prepare the server
 
-Use a trusted copy of this directory and an absolute `ORCA_CLI_COMMAND` for the coordinator's
-profile. The CLI must accept `environment add --pairing-code -` (stdin) and the server must
+Keep `docker-worker.mjs`, `docker-host.mjs` and `worker-recovery.mjs` together from the same
+trusted revision. Set an absolute `ORCA_CLI_COMMAND` for the coordinator's profile.
+The CLI must accept `environment add --pairing-code -` (stdin) and the server must
 support paired workers. The pairing code stays out of argv. An old CLI fails at pairing.
 Use the local `rootless` context with cgroup v2, the user's standard Docker socket and the
 daemon name in `~/.config/orca-vm/docker-ssh.json` as in the desktop recipe. Omit `sshHost`
@@ -91,3 +92,49 @@ state, refuses dirty or detached worktrees and exports a private Git bundle befo
 and removing that container. Keep the receipt and backup path. Verify with `git bundle verify`
 in an empty repository and review before importing. If interrupted, inspect the exact container
 ID, label, pairing and task in `$dir/$id` before recovery. Never prune by name prefix.
+
+## Recover an exited worker
+
+`resume` only unpauses a paused container. Never start an exited container. Its volatile
+home held the release, checkout and agent profile. Its Docker metadata can survive their loss.
+
+While the worker is running, quiesce writers and commit all branches. Run
+`./docker-worker.mjs checkpoint "$id"` to save a new private bundle without removing the
+worker. Keep the receipt and SHA-256 separately. Review the saved history before reuse.
+Only committed branch content can be reconstructed this way. Preserve other artifacts
+separately. Never save a home, login, runtime profile or pending queue as recovery input.
+
+1. Keep the original receipt, pairing and stopped container. Check the exact project,
+   approvals and independently trusted SHA-256 values for the release and selected bundle.
+   An archive checksum computed after a failure alone cannot establish provenance.
+2. Keep the dedicated coordinator idle throughout recovery. Reconcile all launch attempts,
+   follow-ups, external queues and scheduled work before setting `--queue-reviewed`.
+   Use its local CLI profile from an unbound shell. The launcher checks worker inventory
+   across all Runs and reads each Run's tasks. Unreadable, scoped, paginated, stale remote
+   or unsettled state blocks replacement. The check captures one snapshot and cannot
+   lock a scheduler.
+   Stop for manual reconciliation if the original coordinator is unavailable.
+3. For an unused worker without checkpoints, supply the approved project bundle digest.
+   Older receipts need an explicit `--project`. If a checkpoint exists or a task was
+   recorded, use the second form with the reviewed checkpoint's own digest and branch.
+
+```sh
+# Choose one form only
+./docker-worker.mjs recover "$id" --project example --queue-reviewed \
+  --runtime-sha256 "$release_sha" --bundle-sha256 "$project_sha"
+
+# checkpoint is the filename under $dir/$id, including the .bundle suffix
+./docker-worker.mjs recover "$id" --project example --queue-reviewed \
+  --runtime-sha256 "$release_sha" --bundle-sha256 "$checkpoint_sha" \
+  --checkpoint "$checkpoint" --branch "$branch"
+```
+
+The launcher validates both inputs in a separate container before extracting the release
+and checking Git objects. It restores local branches and tags, pairs a fresh runtime and
+returns a new receipt with `loginRequired: true`. The old receipt records the replacement
+ID. A source lock and Docker label also guard against repeating interrupted recoveries.
+Inspect a leftover lock or replacement manually. Never discard an ambiguous receipt.
+
+Check the new ID, repo and commit before directing anything at it. Obtain explicit owner
+approval for a dedicated interactive sign-in in that container. Update any owner-side
+references to the new receipt separately. Recovery never starts a task or retries a dispatch.
