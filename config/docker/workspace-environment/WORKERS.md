@@ -3,12 +3,13 @@
 A coordinator on Linux can opt a project into one disposable container per new worker.
 The launcher uses the existing paired-server transport (`worker-start --on`). A plain SSH
 recipe result is insufficient for that command, so the container runs headless Orca directly.
-Existing workers, project hooks, desktop Docker SSH and ordinary worker starts stay unchanged.
+The launcher leaves active containers, project hooks, desktop Docker SSH and ordinary
+worker starts alone. It refuses to start or resume workers lacking verified isolation.
 
 ## Prepare the server
 
-Keep `docker-worker.mjs`, `docker-host.mjs`, `worker-project.mjs` and `worker-recovery.mjs`
-together from the same trusted revision. Set an absolute `ORCA_CLI_COMMAND` for the coordinator's profile.
+Keep the five launcher modules together from one trusted revision (`docker-worker.mjs`,
+`docker-host.mjs`, `worker-project.mjs`, `worker-network.mjs` and `worker-recovery.mjs`). Set an absolute `ORCA_CLI_COMMAND` for the coordinator's profile.
 The CLI must accept `environment add --pairing-code -` (stdin) and the server must
 support paired workers. The pairing code stays out of argv. An old CLI fails at pairing.
 Use the local `rootless` context with cgroup v2, the user's standard Docker socket and the
@@ -17,8 +18,7 @@ and unset `DOCKER_HOST`. All files below are private to the server user.
 
 Use a reviewed, credential-free image. The Dockerfile's `worker-tools` target ends before the
 repository clone. Build it separately as `orca-workspace-env:worker-base` with the same
-`PNPM_VERSION` and `BUN_VERSION` build args as the desktop image. An existing audited
-`orca-workspace-env:base` can also be selected with `"image": "base"`. Its home is masked.
+`PNPM_VERSION` and `BUN_VERSION` build args as the desktop image. The worker base must contain no checkout.
 Never authorize a login snapshot or a derived image. Pin the reviewed image ID from
 `docker --context rootless image inspect orca-workspace-env:worker-base --format '{{.Id}}'`.
 A tag alone cannot establish provenance.
@@ -36,16 +36,6 @@ runtime="runtimes/node-$(cat "$slot/.runtime-node")/bin/node"
 tar --transform="s,^$slot,slot," -cf "$dir/orcad.tar" "$slot" "$runtime"
 ```
 
-Create `$dir/config.json`. Each entry enables this launcher only for the named project
-and selects its source branch. Remove an entry to block new creates.
-
-```json
-{
-  "baseId": "sha256:<reviewed image ID>",
-  "projects": { "example": "main" }
-}
-```
-
 Supply `$dir/example.bundle` from a separate approved Git repository containing only safe code
 and synthetic fixtures (`git bundle create "$dir/example.bundle" main`). Review all reachable
 history. A branch bundle includes its ancestors. Never package a live checkout, production
@@ -54,8 +44,7 @@ fixture first. Keep sensitive project names and the allowlist outside source con
 
 ## Prepare a separate project for a bot
 
-The branch string above retains the original behavior. For an isolated project, give the
-bot its own private `XDG_CONFIG_HOME` and a single object entry in `$dir/config.json`.
+Give the bot its own private `XDG_CONFIG_HOME` and a single object entry in `$dir/config.json`.
 Keep the coordinator, approvals, receipts and bundles separate for each project.
 
 ```json
@@ -70,7 +59,8 @@ Keep the coordinator, approvals, receipts and bundles separate for each project.
       "size": "small",
       "cliSha256": "<approved CLI digest>",
       "runtimeSha256": "<approved release digest>",
-      "bundleSha256": null
+      "bundleSha256": null,
+      "egress": null
     }
   }
 }
@@ -86,15 +76,15 @@ Use a clean launch environment. Directories under one Unix account separate stat
 do not isolate mutually untrusted operators.
 
 Run `./docker-worker.mjs validate example` from the launcher directory. This inspects the
-local rootless host, pinned image, file hashes, branch and profile directory without
+local rootless host, pinned image, file hashes, branch, profile and egress controls without
 starting a container, contacting Orca or signing in. Exit 2 lists blockers in JSON.
 Exit 1 indicates an invalid configuration or host failure. Exit 0 covers static preflight
 only. Check coordinator reachability, available resources, toolchain and account separately.
 
-| Size                   | CPUs | RAM and swap cap |  Home | Temporary | Processes |
-| ---------------------- | ---: | ---------------: | ----: | --------: | --------: |
-| small                  |    1 |            2 GiB | 1 GiB |   128 MiB |       256 |
-| standard (also legacy) |    2 |            4 GiB | 2 GiB |   256 MiB |       512 |
+| Size     | CPUs | RAM and swap cap |  Home | Temporary | Processes |
+| -------- | ---: | ---------------: | ----: | --------: | --------: |
+| small    |    1 |            2 GiB | 1 GiB |   128 MiB |       256 |
+| standard |    2 |            4 GiB | 2 GiB |   256 MiB |       512 |
 
 Both sizes allow 64 MiB shared memory. The caps apply per container. Check aggregate
 capacity before allowing simultaneous launches. Use independently authorized accounts.
@@ -104,14 +94,53 @@ the transferred bytes before extraction and binds the container to its configura
 Changing the configuration blocks start, resume and recovery under the changed settings.
 Keep the original CLI and coordinator available to save work before rotating approvals.
 
+## Require a restricted network
+
+A null or missing `egress` blocks creation, including recovery. Branch-only legacy
+profiles cannot create workers. Legacy containers can still be checkpointed, suspended
+and saved for removal. Use a new isolated configuration for subsequent work. Validation
+reports `egress-unconfigured` or `egress-unverified` when the required infrastructure is
+absent, incomplete or in use. There is no fallback to the default Docker bridge.
+
+A deployment operator must provide the following infrastructure independently. This
+launcher never provisions networks, relays, firewall rules or host services. Set
+`egress` inside the project entry only after verifying the destination policy.
+
+```json
+{
+  "networkId": "<full Docker network ID>",
+  "relayId": "<full relay container ID>",
+  "relayImageId": "sha256:<reviewed relay image ID>",
+  "policySha256": "<digest of the reviewed destination policy>"
+}
+```
+
+- Reserve one local IPv4 Docker bridge per worker and relay. It must be internal with
+  `com.docker.network.bridge.gateway_mode_ipv4=isolated` and IPv6 disabled. Label both
+  network and relay `orca.worker.project=<project key>`. The relay must be its only
+  member before creation. Docker must support isolated gateway mode.
+- The worker publishes no port and has only that network, loopback DNS configuration,
+  no default IPv4 route and no host mounts. It receives proxy variables pointing to the
+  relay's internal IP on port 3128. Clients that ignore them may fail to connect.
+- The trusted relay forwards its single host loopback binding on container TCP 6768
+  to `worker:6768` on the isolated bridge. Its internal proxy must enforce the reviewed
+  per-project allowlist and deny everything else, including private and metadata routes.
+  Keep the relay read-only and unprivileged with no mounts. Its Docker health check must
+  be the exec form `["CMD","/usr/local/bin/orca-egress-check","--policy-sha256","<digest>"]`.
+  Only report healthy while the live rules match the digest and denial checks succeed.
+- Independently audit the relay implementation and test allowed and denied destinations
+  before enabling a project. The launcher checks the pinned identity, exact health
+  command, healthy status, network membership and loopback binding. It relies on that
+  trusted health check for the policy inside the relay. The relay must fail closed on
+  policy loss during a task. The launcher rechecks at lifecycle transitions and does
+  not continuously supervise the daemon or modify networks.
+
 ## Run one task
 
 From this directory on the coordinator server, run `./docker-worker.mjs create example`.
 Keep the JSON receipt. Use its `id` as `$id` and its full container ID as `$container`.
-Orca pairs over a random loopback port and registers the clone with a new remote repo ID.
+Orca pairs through the relay’s loopback binding and registers the clone with a new remote repo ID.
 Git origin is a local bundle. No GitHub token, host agent credentials or host mounts are passed.
-The container has ordinary outbound Docker networking. Use only in a network approved for
-the project's access requirements.
 
 An operator signs in inside that one container with a distinct, least-privilege account
 (e.g. `docker --context rootless exec -it "$container" codex login --device-auth`).

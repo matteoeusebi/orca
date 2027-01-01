@@ -159,4 +159,5 @@ export function verifyOperation(dir, project, cli, command, agent, approval) {
   ) {
     throw new Error('Verify the dedicated coordinator and CLI before continuing.')
   }
+  return settings
 }

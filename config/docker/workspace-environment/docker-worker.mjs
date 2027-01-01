@@ -19,6 +19,7 @@ import {
   projectSettings,
   requireApproval
 } from './worker-project.mjs'
+import { egressBlocker, requireNetwork } from './worker-network.mjs'
 import { prepareRecovery } from './worker-recovery.mjs'
 
 const ROOT = '/home/node/project'
@@ -94,6 +95,7 @@ function create(docker, project, recovery) {
     throw new Error('Recovery inputs conflict with project approval.')
   }
   const imageId = inspectImage(docker, config)
+  const network = requireNetwork(docker, settings)
   const id = randomUUID()
   const name = `orca-worker-${id}`
   const dir = join(DIR, id)
@@ -124,8 +126,7 @@ function create(docker, project, recovery) {
     '--tmpfs',
     `/tmp:rw,exec,nosuid,nodev,size=${limits.tmpMiB}m,mode=1777`,
     '--shm-size=64m',
-    '-p',
-    '127.0.0.1::6768',
+    ...network.args,
     '-e',
     'ORCA_BACKGROUND_LAUNCH=1',
     '-e',
@@ -143,6 +144,13 @@ function create(docker, project, recovery) {
     writeFileSync(join(dir, 'container'), container)
     writeFileSync(join(dir, 'project'), project)
     docker(['start', container])
+    const checkNetwork = () => {
+      const [info] = JSON.parse(docker(['container', 'inspect', container]).stdout)
+      if (info.Id !== container || requireNetwork(docker, settings, info).port !== network.port) {
+        throw new Error('Project relay changed during startup.')
+      }
+    }
+    checkNetwork()
     const exec = (args, options) => docker(['exec', '-i', container, ...args], options)
     exec([
       'sh',
@@ -151,55 +159,49 @@ function create(docker, project, recovery) {
       test "$(cat /sys/fs/cgroup/memory.max)" = ${limits.memoryGiB * 1024 ** 3}
       test "$(cat /sys/fs/cgroup/cpu.max)" = "${limits.cpus * 100000} 100000"
       test "$(cat /sys/fs/cgroup/pids.max)" = ${limits.pids}
+      test "$(ls /sys/class/net | wc -l)" = 2
+      test -d /sys/class/net/lo
+      awk '$2 == "00000000" { exit 1 }' /proc/net/route
       mkdir runtime
     `
     ])
     withFile(bundle, 'r', (inputFd) => exec(['sh', '-ec', 'cat > source.bundle'], { inputFd }))
-    if (recovery || policy) {
-      withFile(runtime, 'r', (inputFd) => exec(['sh', '-ec', 'cat > release.tar'], { inputFd }))
-      const hashes = exec(['sha256sum', '--check', '--strict', '-'], {
-        input: `${recovery?.runtimeHash ?? policy.runtimeSha256}  release.tar\n${recovery?.bundleHash ?? policy.bundleSha256}  source.bundle\n`,
-        allowFailure: true
-      })
-      if (hashes.code !== 0) {
-        throw new Error('Runtime or bundle digest mismatch.')
-      }
-      if (
-        exec(
-          [
-            'sh',
-            '-ec',
-            'tar -xf release.tar -C runtime && test -s runtime/slot/orcad.js && rm release.tar'
-          ],
-          { allowFailure: true }
-        ).code !== 0
-      ) {
-        throw new Error('Invalid runtime archive.')
-      }
-      exec(['git', 'init', ROOT])
-      const git = (...args) => exec(['git', '-C', ROOT, ...args])
-      if (
-        exec(['git', '-C', ROOT, 'bundle', 'verify', '../source.bundle'], { allowFailure: true })
-          .code !== 0
-      ) {
-        throw new Error('Invalid or incomplete Git bundle.')
-      }
-      git('remote', 'add', 'origin', '/home/node/source.bundle')
-      git('fetch', '--tags', '--update-head-ok', 'origin', 'refs/heads/*:refs/heads/*')
-      git('fsck', '--strict')
-      git('show-ref', '--verify', `refs/heads/${branch}`)
-      git('checkout', '--force', branch)
-      git('branch', '--set-upstream-to', `origin/${branch}`, branch)
-    } else {
-      withFile(runtime, 'r', (inputFd) => exec(['tar', '-xf', '-', '-C', 'runtime'], { inputFd }))
-      exec(['git', 'clone', '--single-branch', '--branch', branch, 'source.bundle', ROOT])
+    withFile(runtime, 'r', (inputFd) => exec(['sh', '-ec', 'cat > release.tar'], { inputFd }))
+    const hashes = exec(['sha256sum', '--check', '--strict', '-'], {
+      input: `${recovery?.runtimeHash ?? policy.runtimeSha256}  release.tar\n${recovery?.bundleHash ?? policy.bundleSha256}  source.bundle\n`,
+      allowFailure: true
+    })
+    if (hashes.code !== 0) {
+      throw new Error('Runtime or bundle digest mismatch.')
     }
-    const endpoint = docker(['port', container, '6768/tcp']).stdout
-    const port = /^127\.0\.0\.1:(\d+)$/.exec(endpoint)?.[1]
-    if (!port) {
-      throw new Error('Expected a loopback-only port.')
+    if (
+      exec(
+        [
+          'sh',
+          '-ec',
+          'tar -xf release.tar -C runtime && test -s runtime/slot/orcad.js && rm release.tar'
+        ],
+        { allowFailure: true }
+      ).code !== 0
+    ) {
+      throw new Error('Invalid runtime archive.')
     }
-    exec(['sh', '-ec', 'cat >port'], { input: port })
+    exec(['git', 'init', ROOT])
+    const git = (...args) => exec(['git', '-C', ROOT, ...args])
+    if (
+      exec(['git', '-C', ROOT, 'bundle', 'verify', '../source.bundle'], { allowFailure: true })
+        .code !== 0
+    ) {
+      throw new Error('Invalid or incomplete Git bundle.')
+    }
+    git('remote', 'add', 'origin', '/home/node/source.bundle')
+    git('fetch', '--tags', '--update-head-ok', 'origin', 'refs/heads/*:refs/heads/*')
+    git('fsck', '--strict')
+    git('show-ref', '--verify', `refs/heads/${branch}`)
+    git('checkout', '--force', branch)
+    git('branch', '--set-upstream-to', `origin/${branch}`, branch)
+    checkNetwork()
+    exec(['sh', '-ec', 'cat >port'], { input: network.port })
     const ready = exec([
       'sh',
       '-ec',
@@ -246,6 +248,18 @@ function operate(docker, command, id, values) {
   }
 }
 
+function verifyWorkerNetwork(docker, info, read, command, agent) {
+  const approval = info.Config.Labels[APPROVAL]
+  if (approval !== undefined) {
+    const settings = verifyOperation(DIR, read('project'), cli, command, agent, approval)
+    if (command === 'start' || command === 'resume') {
+      requireNetwork(docker, settings, info)
+    }
+  } else if (command === 'start' || command === 'resume') {
+    throw new Error('Cannot start or resume a worker without verified network isolation.')
+  }
+}
+
 function operateLocked(docker, command, id, values, dir) {
   const read = (key) => readFileSync(join(dir, key), 'utf8')
   const container = read('container')
@@ -267,9 +281,7 @@ function operateLocked(docker, command, id, values, dir) {
     throw new Error(`Expected worker state ${expected}, found ${info.State.Status}.`)
   }
   const environment = read('environment')
-  if (info.Config.Labels[APPROVAL] !== undefined) {
-    verifyOperation(DIR, read('project'), cli, command, values.agent, info.Config.Labels[APPROVAL])
-  }
+  verifyWorkerNetwork(docker, info, read, command, values.agent)
   if (command === 'suspend' || command === 'resume') {
     docker([command === 'suspend' ? 'pause' : 'unpause', container])
     return { id, command }
@@ -296,6 +308,11 @@ function operateLocked(docker, command, id, values, dir) {
     if (docker(['exec', container, ...status], { allowFailure: true }).code !== 0) {
       throw new Error('Sign in with a dedicated worker account first.')
     }
+    const [current] = JSON.parse(docker(['container', 'inspect', container]).stdout)
+    if (current.Id !== container || current.State.Status !== 'running') {
+      throw new Error('Worker changed before launch.')
+    }
+    verifyWorkerNetwork(docker, current, read, command, agent)
     writeFileSync(join(dir, 'task'), task, { flag: 'wx' })
     const receipt = orca([
       'orchestration',
@@ -421,6 +438,10 @@ try {
     const settings = projectSettings(DIR, key)
     inspectImage(docker, settings.config)
     const result = inspectInputs(DIR, settings, cli)
+    const network = egressBlocker(docker, settings)
+    if (network) {
+      result.blockers.push(network)
+    }
     console.log(JSON.stringify(result))
     if (result.blockers.length) {
       process.exitCode = 2
