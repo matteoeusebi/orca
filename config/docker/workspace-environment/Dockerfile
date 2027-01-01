@@ -1,12 +1,8 @@
 # syntax=docker/dockerfile:1
-FROM node:24-trixie
+FROM node:24-trixie AS worker-tools
 
 ARG PNPM_VERSION
 ARG BUN_VERSION
-ARG REPO_URL
-ARG REPO_REF
-# Only invalidates the clone layer when the branch moves.
-ARG REPO_HEAD
 
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       -o /etc/apt/keyrings/githubcli.gpg --create-dirs \
@@ -49,6 +45,11 @@ RUN echo 'LANG=C.UTF-8' >> /etc/environment
 
 USER node
 WORKDIR /home/node
+
+FROM worker-tools AS desktop
+ARG REPO_URL
+ARG REPO_REF
+ARG REPO_HEAD
 RUN echo "${REPO_HEAD}" \
   && git clone --filter=blob:none --branch "${REPO_REF}" "${REPO_URL}" orca \
   && cd orca && pnpm install --frozen-lockfile

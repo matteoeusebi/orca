@@ -1,3 +1,4 @@
+import { readStdin } from '../arguments/flag-or-stdin-payload'
 import type { CommandHandler } from '../dispatch/dispatch'
 import { formatEnvironment, formatEnvironmentList } from './environment-format'
 import { formatHostList, formatHostName, type HostNameResult } from './host-format'
@@ -59,7 +60,8 @@ export const ENVIRONMENT_HANDLERS: Record<string, CommandHandler> = {
       : 'Choose a local name with --name <name> and supply the server pairing code with --pairing-code <code>.'
     const name = getRequiredStringFlag(flags, 'name', usage)
     refuseReservedEnvironmentName(name)
-    const pairingCode = getRequiredStringFlag(flags, 'pairing-code', usage)
+    const code = getRequiredStringFlag(flags, 'pairing-code', usage)
+    const pairingCode = code === '-' ? (await readStdin('pairing code')).trim() : code
     const probe = await probeCliPairingCode(pairingCode)
     const userDataPath = getDefaultUserDataPath()
     // Only a host that just accepted this code may replace a saved pairing (#52599).
