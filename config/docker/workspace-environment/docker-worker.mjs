@@ -20,12 +20,12 @@ import {
   requireApproval
 } from './worker-project.mjs'
 import { egressBlocker, requireNetwork } from './worker-network.mjs'
+import { APPROVAL, withWorkerSlot } from './worker-slot.mjs'
 import { prepareRecovery } from './worker-recovery.mjs'
 
 const ROOT = '/home/node/project'
 const DIR = join(CONFIG_DIR, 'workers')
 const LABEL = 'orca.worker.instance'
-const APPROVAL = 'orca.worker.approval'
 const cli = process.env.ORCA_CLI_COMMAND
 
 function orca(args, input) {
@@ -447,8 +447,9 @@ try {
       process.exitCode = 2
     }
   } else {
-    const result =
+    const result = withWorkerSlot(docker, command, key, () =>
       command === 'create' ? create(docker, key) : operate(docker, command, key, values)
+    )
     console.log(JSON.stringify(result))
   }
 } catch (error) {

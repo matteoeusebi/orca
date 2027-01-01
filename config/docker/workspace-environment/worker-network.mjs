@@ -34,7 +34,14 @@ function inspectRelay(docker, id, policySha256) {
     '.HostConfig.Privileged',
     'len .Mounts',
     `index .Config.Labels "${PROJECT}"`,
-    'json .NetworkSettings.Ports'
+    'json .NetworkSettings.Ports',
+    'len .NetworkSettings.Networks',
+    'eq .Config.User "node"',
+    'eq (json .Config.Entrypoint) "[\\"/usr/local/bin/orca-egress-check\\"]"',
+    'eq (json .Config.Cmd) "[\\"--serve\\"]"',
+    'eq (json .HostConfig.CapDrop) "[\\"ALL\\"]"',
+    'not .HostConfig.CapAdd',
+    'eq .HostConfig.RestartPolicy.Name "no"'
   ]
   const output = docker([
     'container',
@@ -53,7 +60,14 @@ function inspectRelay(docker, id, policySha256) {
     privileged,
     mounts,
     project,
-    rawPorts
+    rawPorts,
+    interfaces,
+    user,
+    entry,
+    args,
+    dropped,
+    noExtraCaps,
+    noRestart
   ] = output.split('\n')
   const ports = JSON.parse(rawPorts)
   const bindings = ports['6768/tcp']
@@ -65,6 +79,13 @@ function inspectRelay(docker, id, policySha256) {
     readonly !== 'true' ||
     privileged !== 'false' ||
     mounts !== '0' ||
+    interfaces !== '2' ||
+    user !== 'true' ||
+    entry !== 'true' ||
+    args !== 'true' ||
+    dropped !== 'true' ||
+    noExtraCaps !== 'true' ||
+    noRestart !== 'true' ||
     Object.values(ports).filter(Boolean).length !== 1 ||
     bindings?.length !== 1 ||
     bindings[0].HostIp !== '127.0.0.1' ||
@@ -76,12 +97,12 @@ function inspectRelay(docker, id, policySha256) {
   return { image, project, port: bindings[0].HostPort }
 }
 
-function checkAttachment(network, worker) {
+function checkAttachment(network, worker, workerIp) {
   const endpoints = Object.values(worker.NetworkSettings.Networks)
   if (
     endpoints.length !== 1 ||
     endpoints[0].NetworkID !== network.Id ||
-    !network.Containers[worker.Id] ||
+    network.Containers[worker.Id]?.IPv4Address?.split('/')[0] !== workerIp ||
     Object.keys(worker.HostConfig.PortBindings ?? {}).length ||
     worker.HostConfig.Privileged !== false ||
     worker.Mounts.length ||
@@ -97,8 +118,12 @@ function checkAttachment(network, worker) {
 }
 
 export function requireNetwork(docker, settings, worker) {
-  const { networkId, relayId, relayImageId, policySha256 } = settings.policy?.egress ?? {}
+  const { networkId, relayId, relayImageId, policySha256, workerIp, relayIp } =
+    settings.policy?.egress ?? {}
   if (
+    !isIPv4(workerIp) ||
+    !isIPv4(relayIp) ||
+    workerIp === relayIp ||
     !ID.test(policySha256) ||
     !ID.test(networkId) ||
     !ID.test(relayId) ||
@@ -121,11 +146,11 @@ export function requireNetwork(docker, settings, worker) {
     throw new Error('Expected an isolated internal bridge dedicated to one worker and its relay.')
   }
   if (worker) {
-    checkAttachment(network, worker)
+    checkAttachment(network, worker, workerIp)
   }
   const address = network.Containers[relayId].IPv4Address.split('/')[0]
   const relay = inspectRelay(docker, relayId, policySha256)
-  if (!isIPv4(address) || relay.image !== relayImageId || relay.project !== settings.project) {
+  if (address !== relayIp || relay.image !== relayImageId || relay.project !== settings.project) {
     throw new Error('Unverified project relay.')
   }
   const proxy = `http://${address}:3128`
@@ -134,6 +159,8 @@ export function requireNetwork(docker, settings, worker) {
     args: [
       '--network',
       networkId,
+      '--ip',
+      workerIp,
       '--network-alias',
       'worker',
       '--dns',

@@ -88,6 +88,11 @@ function profileBlockers(dir, policy, cli) {
   }
   if (!cli || !isAbsolute(cli) || !matches(cli, policy.cliSha256)) {
     blockers.push('cli-unverified')
+  } else {
+    const help = run(cli, ['environment', 'add', '--help'], { allowFailure: true })
+    if (help.code !== 0 || !/^\s*--pairing-code .* - .*stdin/m.test(help.stdout)) {
+      blockers.push('cli-stdin-unsupported')
+    }
   }
   return blockers
 }

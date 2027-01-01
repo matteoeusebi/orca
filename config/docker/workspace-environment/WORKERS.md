@@ -8,10 +8,12 @@ worker starts alone. It refuses to start or resume workers lacking verified isol
 
 ## Prepare the server
 
-Keep the five launcher modules together from one trusted revision (`docker-worker.mjs`,
-`docker-host.mjs`, `worker-project.mjs`, `worker-network.mjs` and `worker-recovery.mjs`). Set an absolute `ORCA_CLI_COMMAND` for the coordinator's profile.
+Keep the six launcher modules together from one trusted revision (`docker-worker.mjs`,
+`docker-host.mjs`, `worker-project.mjs`, `worker-network.mjs`, `worker-slot.mjs` and `worker-recovery.mjs`). Set an absolute `ORCA_CLI_COMMAND` for the coordinator's profile.
 The CLI must accept `environment add --pairing-code -` (stdin) and the server must
-support paired workers. The pairing code stays out of argv. An old CLI fails at pairing.
+support paired workers. The pairing code stays out of argv. Use a separate, digest-pinned CLI without replacing the installed command.
+Preflight checks its local `environment add --help` for the stdin option. Review CLI provenance
+before validation, since a matching executable runs during this check.
 Use the local `rootless` context with cgroup v2, the user's standard Docker socket and the
 daemon name in `~/.config/orca-vm/docker-ssh.json` as in the desktop recipe. Omit `sshHost`
 and unset `DOCKER_HOST`. All files below are private to the server user.
@@ -86,8 +88,17 @@ only. Check coordinator reachability, available resources, toolchain and account
 | small    |    1 |            2 GiB | 1 GiB |   128 MiB |       256 |
 | standard |    2 |            4 GiB | 2 GiB |   256 MiB |       512 |
 
-Both sizes allow 64 MiB shared memory. The caps apply per container. Check aggregate
-capacity before allowing simultaneous launches. Use independently authorized accounts.
+Both sizes allow 64 MiB shared memory. The caps apply per container. Check capacity for the worker,
+coordinator, relay and persistent checkpoints before every launch. The launcher allows
+one occupied worker slot across profiles sharing the server’s rootless UID and daemon.
+Creation, recovery, start and resume take an atomic lock under the UID's runtime directory,
+then check all containers labelled `orca.worker.approval`. Even a created or paused
+container reserves the slot. Exited workers cannot run and require separate reconciliation.
+Inventory errors and stale locks block launches. After interruption review all receipts,
+queues, processes and containers before manually clearing a confirmed stale lock. Use
+one daemon and this launcher for every profile. Other UIDs and direct Docker commands
+are outside this control.
+Use independently authorized accounts.
 After approval, select `codex` or `claude`, pin the bundle digest, set `enabled` to true,
 and validate again. Use the same profile for the commands below. The launcher checks
 the transferred bytes before extraction and binds the container to its configuration.
@@ -110,6 +121,8 @@ launcher never provisions networks, relays, firewall rules or host services. Set
 {
   "networkId": "<full Docker network ID>",
   "relayId": "<full relay container ID>",
+  "workerIp": "<reserved worker IPv4 address>",
+  "relayIp": "<relay IPv4 address on the isolated bridge>",
   "relayImageId": "sha256:<reviewed relay image ID>",
   "policySha256": "<digest of the reviewed destination policy>"
 }
@@ -123,7 +136,7 @@ launcher never provisions networks, relays, firewall rules or host services. Set
   no default IPv4 route and no host mounts. It receives proxy variables pointing to the
   relay's internal IP on port 3128. Clients that ignore them may fail to connect.
 - The trusted relay forwards its single host loopback binding on container TCP 6768
-  to `worker:6768` on the isolated bridge. Its internal proxy must enforce the reviewed
+  to the pinned worker IPv4 address on port 6768 on the isolated bridge. Its internal proxy must enforce the reviewed
   per-project allowlist and deny everything else, including private and metadata routes.
   Keep the relay read-only and unprivileged with no mounts. Its Docker health check must
   be the exec form `["CMD","/usr/local/bin/orca-egress-check","--policy-sha256","<digest>"]`.
@@ -134,6 +147,64 @@ launcher never provisions networks, relays, firewall rules or host services. Set
   trusted health check for the policy inside the relay. The relay must fail closed on
   policy loss during a task. The launcher rechecks at lifecycle transitions and does
   not continuously supervise the daemon or modify networks.
+
+## Prepare and independently review a relay
+
+The project stays disabled with `egress: null` until review. Keep the policy and generated
+build directory private. Use separate, non-overlapping address ranges per project.
+This example is restricted to a disposable offline test with both bridges internal.
+The documentation range on the second bridge permits only synthetic `.test` names
+mapped to that range. The fake server also acts as the authorized ingress client.
+
+```json
+{
+  "project": "example",
+  "workerIp": "172.30.221.3",
+  "insideIp": "172.30.221.2",
+  "outsideIp": "192.0.2.2",
+  "ingressIp": "192.0.2.3",
+  "destinations": [{ "host": "approved.test", "ip": "192.0.2.3" }]
+}
+```
+
+1. Review the local credential-free Node 24 image with user `node`, shell and
+   `/usr/local/bin/node`. From this directory use
+   `node prepare-relay.mjs "$policy" "$baseImageId" "$newDirectory"`. The command
+   validates a nonempty policy and creates a new context without running Docker.
+   Verify the reported SHA-256 against the exact policy bytes. Review the two relay
+   modules and Dockerfile, then build only this context on the rootless daemon with
+   network disabled and no pulls. Record the immutable result ID. Never publish the image.
+2. With no host ports, mount points or external routes, provision two isolated test
+   bridges as above. Attach a fake TCP responder on 6768 only to the worker side and
+   another on 443 only to the second bridge. Attach the relay at its two fixed addresses.
+   Run it as `node` with its original entrypoint, no restart, no capabilities, read-only
+   root, no new privileges and explicit CPU, RAM, swap and PID caps. Check its health
+   with the real digest and require failure with a different digest.
+3. From the worker send `CONNECT approved.test:443 HTTP/1.1` with matching `Host`
+   to the inside address on 3128 and verify a synthetic payload after status 200.
+   Expect 403 for a different hostname, subdomain, IP literal, port, mismatched Host
+   or ordinary HTTP. Verify direct access to the second responder fails, including
+   after stopping the relay. Verify only the authorized source reaches the worker
+   via outside port 6768. With no loopback binding the launcher must reject this fixture.
+   Remove only the test resources after review.
+4. For a real policy use distinct private IPv4 addresses for both interfaces, worker
+   and ingress source. Independently confirm the actual source address seen for
+   loopback forwarding on this rootless daemon. Require a dedicated second bridge,
+   a single host binding on 127.0.0.1 and no other path to the worker. Confirm Docker
+   DNS cannot forward external queries on the isolated worker network. Recheck
+   the effective routing, binding and absence of additional peers or host services.
+5. Approve only exact lowercase hostnames with individually reviewed, dedicated
+   public IPv4 pins on TCP 443. The proxy uses no DNS and checks CONNECT authority
+   and Host. It tunnels bytes and cannot enforce TLS server name, account, URL or
+   payload. A shared IP can serve multiple tenants. If address-level restriction
+   is insufficient, keep the profile disabled. Rebuild and review when pins change.
+   Validate the client’s proxy behavior and pairing path separately before any login.
+6. Have an independent reviewer match the project label, immutable image, container,
+   network, addresses, CLI, runtime, bundle and policy hashes. Record evidence privately
+   and resolve outstanding queue or capacity questions. Only with separate authorization
+   configure the dedicated coordinator, set the reviewed egress fields and enable
+   one project. Validate again. The owner performs guided, project-specific sign-in
+   only in that new worker. Keep all other projects disabled.
 
 ## Run one task
 
