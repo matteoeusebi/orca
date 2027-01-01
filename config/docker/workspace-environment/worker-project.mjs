@@ -112,6 +112,9 @@ export function inspectInputs(dir, settings, cli) {
     if (policy.agent === 'codex' && policy.codexSandbox !== 'workspace-write') {
       blockers.push('codex-sandbox-unverified')
     }
+    if (policy.agent === 'claude' && policy.claudePermissions !== 'delivery-only') {
+      blockers.push('claude-permissions-unverified')
+    }
     blockers.push(...profileBlockers(dir, policy, cli))
     if (!matches(runtime, policy.runtimeSha256)) {
       blockers.push('runtime-unverified')

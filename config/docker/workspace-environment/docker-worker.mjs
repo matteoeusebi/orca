@@ -25,7 +25,7 @@ import {
   recordPairing,
   resumeWorker,
   verifyPairing,
-  requireCodexSandbox
+  requireWorkerPolicy
 } from './worker-pairing.mjs'
 import { prepareRecovery } from './worker-recovery.mjs'
 
@@ -137,6 +137,9 @@ function create(docker, project, recovery) {
     'ORCA_BACKGROUND_LAUNCH=1',
     ...(policy?.agent === 'codex'
       ? ['-e', 'ORCA_DOCKER_WORKER_CODEX_SANDBOX=workspace-write']
+      : []),
+    ...(policy?.agent === 'claude'
+      ? ['-e', 'ORCA_DOCKER_WORKER_CLAUDE_PERMISSIONS=delivery-only']
       : []),
     '-e',
     'ORCA_USER_DATA=/home/node/.orca',
@@ -296,14 +299,10 @@ function operateLocked(docker, command, id, values, dir) {
   const container = read('container')
   const info = inspectWorker(docker, command, id, container)
   const environment = read('environment')
-  const checkSandbox = command === 'check-sandbox'
-  const network = verifyWorkerNetwork(
-    docker,
-    info,
-    read,
-    checkSandbox ? 'start' : command,
-    checkSandbox ? 'codex' : values.agent
-  )
+  const probe =
+    command === 'check-sandbox' ? 'codex' : command === 'check-claude' ? 'claude' : undefined
+  const agent = probe ?? values.agent
+  const network = verifyWorkerNetwork(docker, info, read, probe ? 'start' : command, agent)
   if (command === 'suspend') {
     docker(['pause', container])
     return { id, command }
@@ -314,9 +313,9 @@ function operateLocked(docker, command, id, values, dir) {
   }
   if (network) {
     const runtime = verifyPairing(dir, saved, network.port)
-    if (checkSandbox || (command === 'start' && values.agent === 'codex')) {
-      requireCodexSandbox(docker, orca, container, environment, runtime)
-      if (checkSandbox) {
+    if (probe || command === 'start') {
+      requireWorkerPolicy(docker, orca, container, environment, runtime, agent)
+      if (probe) {
         return { id, command }
       }
     }
@@ -335,7 +334,7 @@ function operateLocked(docker, command, id, values, dir) {
     return { ...replacement, replaces: id, loginRequired: true }
   }
   if (command === 'start') {
-    const { agent, task, from } = values
+    const { task, from } = values
     if (!['codex', 'claude'].includes(agent) || !task || !from) {
       throw new Error('Pass --agent codex|claude --task <id> --from <handle>.')
     }
@@ -465,7 +464,7 @@ try {
   })
   if ((!cli && positionals[0] !== 'validate') || positionals.length !== 2) {
     throw new Error(
-      'Set ORCA_CLI_COMMAND and pass validate|create <project> or check-sandbox|start|suspend|resume|checkpoint|recover|destroy <uuid>.'
+      'Set ORCA_CLI_COMMAND and pass validate|create <project> or check-sandbox|check-claude|start|suspend|resume|checkpoint|recover|destroy <uuid>.'
     )
   }
   const [command, key] = positionals

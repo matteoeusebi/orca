@@ -1,5 +1,5 @@
 import { isWindowsProcessStartTimeAvailable } from '../../windows/windows-process-table'
-import { dockerCodexSandbox } from '../orchestration/workers/launch/docker-worker-sandbox'
+import { dockerWorkerAgent } from '../orchestration/workers/launch/docker-worker-sandbox'
 import type { RuntimeKey } from '../construction/runtime-key'
 import * as host from '../host-runtime-capabilities'
 import {
@@ -223,7 +223,8 @@ export class AdvertisedRuntimeCapabilities {
           (capability !== MOBILE_HOST_ACCOUNT_SIGN_IN_RUNTIME_CAPABILITY || hostAccountSignIn)
       )
       capabilities.push(
-        ...(dockerCodexSandbox ? ['orchestration.dockerCodexSandbox.v1'] : []),
+        ...(dockerWorkerAgent === 'codex' ? ['orchestration.dockerCodexSandbox.v1'] : []),
+        ...(dockerWorkerAgent === 'claude' ? ['orchestration.dockerClaudeDelivery.v1'] : []),
         ...(consent && autoUpdate ? ['agent-cli-receipts.v1'] : []),
         ...(consent ? [host.AGENT_CLI_CONSENT_CAPABILITY] : []),
         ...(autoUpdate ? [host.AGENT_CLI_AUTO_UPDATE_CAPABILITY] : []),

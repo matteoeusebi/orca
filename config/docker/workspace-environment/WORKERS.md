@@ -59,6 +59,7 @@ Keep the coordinator, approvals, receipts and bundles separate for each project.
       "enabled": false,
       "agent": null,
       "codexSandbox": null,
+      "claudePermissions": null,
       "size": "small",
       "cliSha256": "<approved CLI digest>",
       "runtimeSha256": "<approved release digest>",
@@ -115,7 +116,21 @@ CLI overrides, extra arguments and session defaults, including model and effort 
 It uses `--sandbox workspace-write --ask-for-approval never` with
 `sandbox_workspace_write.network_access=false`. Commands cannot request escalation.
 This keeps the command sandbox separate from the agent's own connection to the relay.
-Existing bot defaults remain unchanged. Review Claude's launch permissions separately.
+Existing bot defaults remain unchanged.
+
+For Claude keep `claudePermissions` null until review. The only supported value is
+`"delivery-only"`. This is a narrow receipt test for Claude Code 2.1.358. The new
+runtime advertises `orchestration.dockerClaudeDelivery.v1` for this profile alone.
+It requires a fresh top-level terminal with setup skipped, discards inherited launch
+overrides and uses `dontAsk` with bypass disabled, no user or project settings sources,
+strict MCP configuration and only the Bash tool. The single allow rule is
+`Bash(/home/node/.orca/cli/bin/orca orchestration send --from * --type worker_done *)`.
+Use the absolute CLI path and argument order shown in the worker instructions.
+Claude applies command matching. The rule does not authenticate the sender or validate
+the message. Orca must check the dispatch. The container remains the OS boundary.
+This profile grants no editing or project test commands. A wider list would require
+separate implementation, denial tests and project review. Never use a full-access
+flag or rely on optional sandbox fallback.
 
 ## Require a restricted network
 
@@ -253,17 +268,30 @@ Keep the JSON receipt. Use its `id` as `$id` and its full container ID as `$cont
 Orca pairs through the relay’s loopback binding and registers the clone with a new remote repo ID.
 Git origin is a local bundle. No GitHub token, host agent credentials or host mounts are passed.
 
-Before any Codex sign-in run `./docker-worker.mjs check-sandbox "$id"`. This checks
-the actual Codex Linux sandbox by running a harmless command in the container, then
-requires the original reachable runtime to advertise the policy. Start repeats both
-checks before querying login status or recording a task. A missing capability, timeout
-or a failure to create a bubblewrap namespace blocks dispatch. Keep the profile
-disabled until a compatible reviewed runtime and host can pass with the same container
-restrictions. Never grant extra capabilities, disable sandboxing or bypass the launcher.
+Before sign-in run the appropriate live check. Static validation cannot run these
+probes. Start repeats them before querying login status or recording a task.
+
+- `./docker-worker.mjs check-sandbox "$id"` uses Codex 0.180.0 syntax
+  (`codex sandbox -c ... -- <command>`). It first runs a harmless command with
+  workspace-write and command networking disabled. Failure to create a bubblewrap
+  namespace blocks this step. Next the same sandbox must run the local Orca CLI
+  and report the original reachable runtime ID. A blocked local socket can prevent
+  completion delivery even when the first step works. Status alone cannot prove
+  that a task receipt will be accepted. Test delivery separately before deployment.
+- `./docker-worker.mjs check-claude "$id"` verifies the reviewed Claude CLI version.
+  Exercise the generated launch arguments with a loopback model and a synthetic
+  receiver. Require one completion and refusal of unrelated commands and message types.
+
+Both require the expected policy capability from the original paired runtime. Keep
+the profile disabled on failure. Never grant extra capabilities, enable command
+networking, disable sandboxing or bypass the launcher.
 
 An operator signs in inside that one container with a distinct, least-privilege account
 (e.g. `docker --context rootless exec -it "$container" codex login --device-auth`).
-Do not capture the login or reuse the container. Configure a project-specific Git author
+Use a private interactive terminal for the approved project only. For Claude use the
+official interactive sign-in in that worker. Keep browser prompts, codes and links out
+of transcripts. Never copy a signed-in home, share accounts or capture the login.
+Each fresh or recovered worker needs its own authorization. Configure a project-specific Git author
 inside the container if needed. Keep publication on the host after review of the exported work.
 
 ```sh

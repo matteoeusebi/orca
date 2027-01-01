@@ -28,7 +28,7 @@ import {
   type OrchestrationWorkerLaunchReceipt
 } from '../launch/worker-launch-preferences'
 import { appliedSavedArguments } from '../launch/worker-saved-arguments'
-import { dockerCodexSandbox } from '../../../../../../orchestration/workers/launch/docker-worker-sandbox'
+import { dockerWorkerAgent } from '../../../../../../orchestration/workers/launch/docker-worker-sandbox'
 import { recordWorkerLaunchObservation } from '../../../../../../orchestration/workers/launch/worker-launch-observation'
 import { resolveWorkerPlacementStartupPrompt } from '../launch/windows-worker-startup-prompt'
 
@@ -98,8 +98,8 @@ export async function placeWorkerAgent(
   args: WorkerAgentPlacementArgs
 ): Promise<WorkerAgentPlacement> {
   if (
-    dockerCodexSandbox &&
-    (args.agent !== 'codex' ||
+    dockerWorkerAgent &&
+    (args.agent !== dockerWorkerAgent ||
       !args.creationTarget ||
       args.mode.mode !== 'terminal' ||
       args.requestedWorktree !== 'new-top-level' ||
@@ -107,7 +107,9 @@ export async function placeWorkerAgent(
       args.params.terminal ||
       args.followUp)
   ) {
-    throw new Error('Sandboxed Codex needs a fresh top-level terminal worker.')
+    throw new Error(
+      'Restricted Docker workers require a fresh top-level terminal with setup skipped.'
+    )
   }
   const existing = args.creationTarget ? undefined : requirePlacement(args.resolvedWorktree)
   if (existing && args.params.terminal) {
@@ -202,8 +204,8 @@ async function launchWorkerAgent(
           })
         },
         createWorktree: async ({ startupAgent, promisedAgentChat, onWorkspaceCreated }) => {
-          if (dockerCodexSandbox && startupAgent !== 'codex') {
-            throw new Error('A sandboxed terminal is required.')
+          if (dockerWorkerAgent && startupAgent !== dockerWorkerAgent) {
+            throw new Error('A restricted terminal is required.')
           }
           const target = requirePlacement(args.creationTarget)
           sameNameWorker = await findEarlierSameNameWorker(args.runtime, args.db, {
@@ -233,8 +235,8 @@ async function launchWorkerAgent(
             ...(onStartupPromptCarry ? { onStartupPromptCarry } : {}),
             effects: args.effects
           })
-          if (dockerCodexSandbox && !created.terminalHandle) {
-            throw new Error('Sandboxed startup terminal missing. Refusing fallback launch.')
+          if (dockerWorkerAgent && !created.terminalHandle) {
+            throw new Error('Restricted startup terminal missing. Refusing fallback launch.')
           }
           return {
             worktreeId: created.worktree.id,

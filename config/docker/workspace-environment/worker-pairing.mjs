@@ -58,37 +58,72 @@ export function resumeWorker(docker, orca, container, environment, expected) {
   }
 }
 
-export function requireCodexSandbox(docker, orca, container, environment, expected) {
-  const probe = docker(
-    [
-      'exec',
-      '-w',
-      '/home/node/project',
-      container,
-      'timeout',
-      '10',
-      'codex',
-      'sandbox',
-      'linux',
-      '-c',
-      'sandbox_mode="workspace-write"',
-      '-c',
-      'sandbox_workspace_write.network_access=false',
-      '--',
-      '/bin/echo',
-      'sandbox-ready'
-    ],
-    { allowFailure: true }
-  )
+function requireCodexSandbox(docker, container, expected) {
+  const sandbox = (...command) =>
+    docker(
+      [
+        'exec',
+        '-w',
+        '/home/node/project',
+        container,
+        'timeout',
+        '10',
+        'codex',
+        'sandbox',
+        '-c',
+        'sandbox_mode="workspace-write"',
+        '-c',
+        'sandbox_workspace_write.network_access=false',
+        '--',
+        ...command
+      ],
+      { allowFailure: true }
+    )
+  const probe = sandbox('/bin/echo', 'sandbox-ready')
   if (probe.code !== 0 || probe.stdout !== 'sandbox-ready') {
     throw new Error('Codex workspace sandbox unavailable. Refusing dispatch.')
   }
+  const status = sandbox(
+    '/home/node/.orca/cli/bin/orca',
+    'status',
+    '--environment',
+    'local',
+    '--json'
+  )
+  try {
+    const runtime = JSON.parse(status.stdout).result.runtime
+    if (status.code === 0 && runtime.reachable === true && runtime.runtimeId === expected) {
+      return
+    }
+  } catch {
+    // CLI diagnostics may include private runtime metadata.
+  }
+  throw new Error('Codex sandbox cannot verify the local Orca delivery channel. Refusing dispatch.')
+}
+
+export function requireWorkerPolicy(docker, orca, container, environment, expected, agent) {
+  if (agent === 'codex') {
+    requireCodexSandbox(docker, container, expected)
+  } else if (agent === 'claude') {
+    const version = docker(['exec', container, 'timeout', '10', 'claude', '--version'], {
+      allowFailure: true
+    })
+    if (version.code !== 0 || version.stdout !== '2.1.358 (Claude Code)') {
+      throw new Error('Unverified Claude Code version. Refusing dispatch.')
+    }
+  } else {
+    throw new Error('Unsupported Docker worker agent.')
+  }
+  const capability =
+    agent === 'codex'
+      ? 'orchestration.dockerCodexSandbox.v1'
+      : 'orchestration.dockerClaudeDelivery.v1'
   const runtime = liveRuntime(orca, environment)
   if (
     runtime.runtimeId !== expected ||
     !Array.isArray(runtime.capabilities) ||
-    !runtime.capabilities.includes('orchestration.dockerCodexSandbox.v1')
+    !runtime.capabilities.includes(capability)
   ) {
-    throw new Error('Paired runtime does not enforce the Codex worker sandbox.')
+    throw new Error('Paired runtime does not enforce the required worker policy.')
   }
 }
