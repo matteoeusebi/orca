@@ -8,8 +8,8 @@ worker starts alone. It refuses to start or resume workers lacking verified isol
 
 ## Prepare the server
 
-Keep the six launcher modules together from one trusted revision (`docker-worker.mjs`,
-`docker-host.mjs`, `worker-project.mjs`, `worker-network.mjs`, `worker-slot.mjs` and `worker-recovery.mjs`). Set an absolute `ORCA_CLI_COMMAND` for the coordinator's profile.
+Keep the seven launcher modules together from one trusted revision (`docker-worker.mjs`,
+`docker-host.mjs`, `worker-project.mjs`, `worker-network.mjs`, `worker-slot.mjs`, `worker-pairing.mjs` and `worker-recovery.mjs`). Set an absolute `ORCA_CLI_COMMAND` for the coordinator's profile.
 The CLI must accept `environment add --pairing-code -` (stdin) and the server must
 support paired workers. The pairing code stays out of argv. Use a separate, digest-pinned CLI without replacing the installed command.
 Preflight checks its local `environment add --help` for the stdin option. Review CLI provenance
@@ -121,6 +121,10 @@ launcher never provisions networks, relays, firewall rules or host services. Set
 {
   "networkId": "<full Docker network ID>",
   "relayId": "<full relay container ID>",
+  "uplinkId": "<full second bridge ID>",
+  "port": 16678,
+  "ingressIp": "<second bridge gateway>",
+  "outsideIp": "<relay IPv4 address on the second bridge>",
   "workerIp": "<reserved worker IPv4 address>",
   "relayIp": "<relay IPv4 address on the isolated bridge>",
   "relayImageId": "sha256:<reviewed relay image ID>",
@@ -139,7 +143,7 @@ launcher never provisions networks, relays, firewall rules or host services. Set
   to the pinned worker IPv4 address on port 6768 on the isolated bridge. Its internal proxy must enforce the reviewed
   per-project allowlist and deny everything else, including private and metadata routes.
   Keep the relay read-only and unprivileged with no mounts. Its Docker health check must
-  be the exec form `["CMD","/usr/local/bin/orca-egress-check","--policy-sha256","<digest>"]`.
+  match the generated `CMD-SHELL` check with the exact policy digest.
   Only report healthy while the live rules match the digest and denial checks succeed.
 - Independently audit the relay implementation and test allowed and denied destinations
   before enabling a project. The launcher checks the pinned identity, exact health
@@ -152,9 +156,9 @@ launcher never provisions networks, relays, firewall rules or host services. Set
 
 The project stays disabled with `egress: null` until review. Keep the policy and generated
 build directory private. Use separate, non-overlapping address ranges per project.
-This example is restricted to a disposable offline test with both bridges internal.
+This example is restricted to a disposable test with synthetic traffic on the server.
 The documentation range on the second bridge permits only synthetic `.test` names
-mapped to that range. The fake server also acts as the authorized ingress client.
+mapped to that range. The gateway is the source seen for loopback connections.
 
 ```json
 {
@@ -162,37 +166,51 @@ mapped to that range. The fake server also acts as the authorized ingress client
   "workerIp": "172.30.221.3",
   "insideIp": "172.30.221.2",
   "outsideIp": "192.0.2.2",
-  "ingressIp": "192.0.2.3",
+  "ingressIp": "192.0.2.1",
   "destinations": [{ "host": "approved.test", "ip": "192.0.2.3" }]
 }
 ```
 
-1. Review the local credential-free Node 24 image with user `node`, shell and
-   `/usr/local/bin/node`. From this directory use
-   `node prepare-relay.mjs "$policy" "$baseImageId" "$newDirectory"`. The command
-   validates a nonempty policy and creates a new context without running Docker.
-   Verify the reported SHA-256 against the exact policy bytes. Review the two relay
-   modules and Dockerfile, then build only this context on the rootless daemon with
-   network disabled and no pulls. Record the immutable result ID. Never publish the image.
-2. With no host ports, mount points or external routes, provision two isolated test
-   bridges as above. Attach a fake TCP responder on 6768 only to the worker side and
-   another on 443 only to the second bridge. Attach the relay at its two fixed addresses.
-   Run it as `node` with its original entrypoint, no restart, no capabilities, read-only
-   root, no new privileges and explicit CPU, RAM, swap and PID caps. Check its health
-   with the real digest and require failure with a different digest.
-3. From the worker send `CONNECT approved.test:443 HTTP/1.1` with matching `Host`
-   to the inside address on 3128 and verify a synthetic payload after status 200.
-   Expect 403 for a different hostname, subdomain, IP literal, port, mismatched Host
-   or ordinary HTTP. Verify direct access to the second responder fails, including
-   after stopping the relay. Verify only the authorized source reaches the worker
-   via outside port 6768. With no loopback binding the launcher must reject this fixture.
-   Remove only the test resources after review.
-4. For a real policy use distinct private IPv4 addresses for both interfaces, worker
-   and ingress source. Independently confirm the actual source address seen for
-   loopback forwarding on this rootless daemon. Require a dedicated second bridge,
-   a single host binding on 127.0.0.1 and no other path to the worker. Confirm Docker
-   DNS cannot forward external queries on the isolated worker network. Recheck
-   the effective routing, binding and absence of additional peers or host services.
+1. Review the policy, relay modules and credential-free local Node 24 image with
+   user `node`, shell and `/usr/local/bin/node`. From this directory use
+   `node prepare-relay.mjs "$policy" "$baseImageId" "$newDirectory"` on the configured
+   rootless daemon. Use a clean Docker CLI profile containing only the local context,
+   with no proxy defaults or credentials. This creates a networkless container with `--pull=never`, copies
+   only the policy, two modules and check script, commits the never-started container
+   locally and removes it. No Dockerfile, BuildKit or registry is involved. Keep the
+   staging files private, compare the policy digest and record the immutable image ID.
+   Never publish the image or commit a running or previously used container.
+2. Keep the worker bridge internal and isolated. Label both IPv4 bridges and the relay
+   with the project key. For loopback publication the second bridge must allow a gateway.
+   Use an explicit subnet and gateway, IPv6 disabled and, for the fixture, masquerading
+   disabled. The relay has a default route. Restrict tests to synthetic destinations.
+   Attach the relay at its two pinned addresses. Use `--restart=no`, `--user node`,
+   `--read-only`, `--cap-drop=ALL`, no new privileges or mounts and explicit CPU,
+   memory, swap and PID limits. Use the original entrypoint and health check.
+3. Reserve a unique fixed unprivileged port per profile. Publish only
+   `-p 127.0.0.1:$port:6768` on the relay and record the same integer in `egress.port`.
+   Confirm that `ingressIp` matches the second bridge gateway in policy and configuration.
+   Other local processes can appear with the same address. Pairing authenticates the
+   connection. If the port is occupied, leave the worker paused and reconcile ownership.
+   Never select another port automatically or stop the occupying service.
+   A failed bind can detach the second bridge. When the port becomes available,
+   inspect the stopped relay by its exact ID. Verify ownership, image, fixed binding,
+   project labels, pinned networks, addresses and gateway. If only the approved second
+   bridge is missing, an authorized operator can restore that attachment while stopped
+   with `docker --context rootless network connect --ip "$outsideIp" "$uplinkId" "$relayId"`.
+   Stop on any other mismatch. Start only the verified relay and wait for health.
+   Confirm both IPs and the original loopback binding before resuming the paused worker.
+   The launcher never repairs networks automatically.
+4. In a disposable fixture test CONNECT to `approved.test:443` against a fake TCP
+   responder. Allow exactly one matching Host with or without the default port.
+   Reject other names, subdomains, IP literals, different ports and duplicate Host
+   headers. Remove the responder before invoking the launcher, which requires the
+   relay alone on the second bridge. Verify the isolated worker cannot reach the
+   destination directly or forward DNS externally. Check real pairing through loopback,
+   pause the worker, restart only the test relay, wait for health and confirm resume
+   on the same address. Remove only the test resources after saving the results.
+   For deployment replace the example bridge addresses with reviewed private addresses
+   and verify ingress and routing again.
 5. Approve only exact lowercase hostnames with individually reviewed, dedicated
    public IPv4 pins on TCP 443. The proxy uses no DNS and checks CONNECT authority
    and Host. It tunnels bytes and cannot enforce TLS server name, account, URL or
@@ -249,6 +267,11 @@ ID, label, pairing and task in `$dir/$id` before recovery. Never prune by name p
 
 `resume` only unpauses a paused container. Never start an exited container. Its volatile
 home held the release, checkout and agent profile. Its Docker metadata can survive their loss.
+Creation records the loopback port, pairing revision and runtime identity separately.
+Resume requires those pins and the original healthy relay. After unpause it probes the
+paired environment with `status` and requires the same reachable runtime. On failure it
+attempts to pause again and reports any rollback failure. Receipts predating these pins
+require manual reconciliation. Do not edit them to force a resume.
 
 While the worker is running, quiesce writers and commit all branches. Run
 `./docker-worker.mjs checkpoint "$id"` to save a new private bundle without removing the
@@ -264,7 +287,12 @@ separately. Never save a home, login, runtime profile or pending queue as recove
    Use its local CLI profile from an unbound shell. The launcher checks worker inventory
    across all Runs and reads each Run's tasks. Unreadable, scoped, paginated, stale remote
    or unsettled state blocks replacement. The check captures one snapshot and cannot
-   lock a scheduler.
+   lock a scheduler. Local workers must have released terminals. A paired worker has
+   no local terminal state. Its server, dispatch, Run, task and final outcome must agree
+   with the source receipt and the coordinator. Historical paired rows need matching
+   replacement or removal receipts. Unknown histories, re-pairing, duplicate assignments
+   or contradictory outcomes require manual reconciliation. A rejected launch without
+   a confirmed dispatch retains its task marker to prevent an ambiguous retry.
    Stop for manual reconciliation if the original coordinator is unavailable.
 3. For an unused worker without checkpoints, supply the approved project bundle digest.
    Older receipts need an explicit `--project`. If a checkpoint exists or a task was

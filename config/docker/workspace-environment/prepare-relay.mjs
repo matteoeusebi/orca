@@ -1,47 +1,81 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { connectDockerHost } from './docker-host.mjs'
 import { relayRules } from './relay-policy.mjs'
 
 const [file, base, dir] = process.argv.slice(2)
 if (!file || !dir || !/^sha256:[a-f0-9]{64}$/.test(base)) {
   throw new Error(
-    'Pass policy.json, a reviewed local Node 24 image ID and a new private build directory.'
+    'Pass policy.json, a reviewed local Node 24 image ID and a new private staging directory.'
   )
 }
 const raw = readFileSync(file)
 const policy = JSON.parse(raw)
-const rules = relayRules(policy)
-if (!rules.size) {
+if (!relayRules(policy).size) {
   throw new Error('Empty destination list. No relay prepared.')
 }
 const digest = createHash('sha256').update(raw).digest('hex')
-mkdirSync(dir, { mode: 0o700 })
-const put = (name, data, mode = 0o600) => writeFileSync(join(dir, name), data, { flag: 'wx', mode })
-put('policy.json', raw)
-for (const name of ['relay-policy.mjs', 'worker-relay.mjs']) {
-  put(name, readFileSync(new URL(name, import.meta.url)))
+const { docker } = connectDockerHost({ rootless: true })
+const [image] = JSON.parse(docker(['image', 'inspect', base]).stdout)
+if (
+  image.Id !== base ||
+  image.Config.Volumes ||
+  image.RepoTags?.some((tag) => tag.endsWith(':authenticated'))
+) {
+  throw new Error('Expected the reviewed local base without volumes.')
 }
-put('check', '#!/bin/sh\nexec /usr/local/bin/node /opt/orca/worker-relay.mjs "$@"\n', 0o755)
-put(
-  'Dockerfile',
-  `FROM ${base}
-LABEL orca.worker.project="${policy.project}"
-USER node
-WORKDIR /opt/orca
-COPY --chown=node:node relay-policy.mjs worker-relay.mjs policy.json ./
-COPY --chown=node:node check /usr/local/bin/orca-egress-check
-ENTRYPOINT ["/usr/local/bin/orca-egress-check"]
-CMD ["--serve"]
-HEALTHCHECK --interval=10s --timeout=4s --retries=2 CMD ["/usr/local/bin/orca-egress-check","--policy-sha256","${digest}"]
-`
-)
-console.log(
-  JSON.stringify({
-    project: policy.project,
-    policySha256: digest,
-    workerIp: policy.workerIp,
-    relayIp: policy.insideIp
-  })
-)
+mkdirSync(dir, { mode: 0o700 })
+// A never-started container avoids registry resolution by the Dockerfile frontend.
+const container = docker([
+  'create',
+  '--pull=never',
+  '--network=none',
+  '--user',
+  'node',
+  '--label',
+  `orca.worker.project=${policy.project}`,
+  '--label',
+  `orca.worker.ingress=${policy.ingressIp}`,
+  '--health-cmd',
+  `/usr/local/bin/orca-egress-check --policy-sha256 ${digest}`,
+  '--health-interval=10s',
+  '--health-timeout=4s',
+  '--health-retries=2',
+  '--entrypoint',
+  '/usr/local/bin/orca-egress-check',
+  base,
+  '--serve'
+]).stdout
+try {
+  function put(name, data, mode = 0o444) {
+    const path = join(dir, name)
+    writeFileSync(path, data, { flag: 'wx' })
+    chmodSync(path, mode)
+    docker(['cp', path, `${container}:/usr/local/bin/${name}`])
+  }
+  put('policy.json', raw)
+  for (const name of ['relay-policy.mjs', 'worker-relay.mjs']) {
+    put(name, readFileSync(new URL(name, import.meta.url)))
+  }
+  put(
+    'orca-egress-check',
+    '#!/bin/sh\nexec /usr/local/bin/node /usr/local/bin/worker-relay.mjs "$@"\n',
+    0o555
+  )
+  const relayImageId = docker(['commit', container]).stdout
+  console.log(
+    JSON.stringify({
+      project: policy.project,
+      policySha256: digest,
+      workerIp: policy.workerIp,
+      relayIp: policy.insideIp,
+      ingressIp: policy.ingressIp,
+      outsideIp: policy.outsideIp,
+      relayImageId
+    })
+  )
+} finally {
+  docker(['rm', container])
+}

@@ -3,7 +3,90 @@ import { join } from 'node:path'
 
 const SHA256 = /^[a-f0-9]{64}$/
 
-function verifyIdle(orca, task, dispatch) {
+function historicalReceipt(dir, row) {
+  const parent = join(dir, '..')
+  return readdirSync(parent).some((id) => {
+    if (!/^[a-f0-9-]{36}$/.test(id)) {
+      return false
+    }
+    const path = join(parent, id)
+    if (!existsSync(join(path, 'replacement')) && !existsSync(join(path, 'removed'))) {
+      return false
+    }
+    const read = (key) => readFileSync(join(path, key), 'utf8')
+    return (
+      read('environment') === row.server.environmentId &&
+      read('task') === row.taskId &&
+      read('dispatch') === row.dispatchId
+    )
+  })
+}
+
+function settled(row, dir, task, dispatch) {
+  if (!['succeeded', 'failed', 'stopped'].includes(row.workerState)) {
+    return false
+  }
+  if (!row.server) {
+    return row.terminalState === 'released'
+  }
+  // Paired rows report no terminal. Bind their final dispatch to a known exited or retired worker.
+  if (
+    row.terminalState !== null ||
+    row.server.repaired ||
+    !row.server.environmentId ||
+    !Number.isFinite(Date.parse(row.server.asOf)) ||
+    row.dispatchStatus !== (row.workerState === 'succeeded' ? 'completed' : 'failed')
+  ) {
+    return false
+  }
+  if (row.dispatchId === dispatch && row.taskId === task) {
+    return row.server.environmentId === readFileSync(join(dir, 'environment'), 'utf8')
+  }
+  return historicalReceipt(dir, row)
+}
+
+function incomplete(result) {
+  return (
+    result.partialHostErrors?.length ||
+    result.warnings?.length ||
+    result.nextCursor ||
+    result.page?.hasMore
+  )
+}
+
+function completedTasks(list) {
+  const summary = list('run-list')
+  const { runs, nextCursor } = summary
+  if (!Array.isArray(runs) || !runs.length || nextCursor !== null || incomplete(summary)) {
+    return
+  }
+  const seen = new Set()
+  const tasks = new Map()
+  for (const { id } of runs) {
+    if (!id || seen.has(id)) {
+      return
+    }
+    seen.add(id)
+    const result = list('task-list', '--brief', '--run', id)
+    if (
+      result.runId !== id ||
+      !Array.isArray(result.tasks) ||
+      result.count !== result.tasks.length ||
+      incomplete(result)
+    ) {
+      return
+    }
+    for (const row of result.tasks) {
+      if (!row.id || tasks.has(row.id) || !['completed', 'failed'].includes(row.status)) {
+        return
+      }
+      tasks.set(row.id, { run: id, status: row.status, dispatch: row.dispatch_id })
+    }
+  }
+  return tasks
+}
+
+function verifyIdle(orca, dir, task, dispatch) {
   const list = (command, ...args) =>
     orca(['orchestration', command, '--environment', 'local', '--full', ...args])
   const inventory = list('worker-list', '--limit', '100')
@@ -13,47 +96,39 @@ function verifyIdle(orca, task, dispatch) {
     inventory.page.nextCursor !== null ||
     !Array.isArray(inventory.workers) ||
     inventory.page.total !== inventory.workers.length ||
-    inventory.partialHostErrors?.length ||
-    inventory.warnings?.length ||
-    inventory.workers.some(
-      (row) =>
-        row.server ||
-        row.terminalState !== 'released' ||
-        !['succeeded', 'failed', 'stopped'].includes(row.workerState)
-    )
+    incomplete(inventory)
   ) {
     return false
   }
-  if (
-    dispatch &&
-    !inventory.workers.some((row) => row.dispatchId === dispatch && row.taskId === task)
-  ) {
+  const tasks = completedTasks(list)
+  if (!tasks) {
     return false
   }
-  const { runs, nextCursor } = list('run-list')
-  if (!Array.isArray(runs) || !runs.length || nextCursor !== null) {
-    return false
-  }
-  let matched = !task
-  for (const { id } of runs) {
-    if (!id) {
-      return false
-    }
-    const result = list('task-list', '--brief', '--run', id)
+  const ids = new Set()
+  const assignments = new Set()
+  let matched = !dispatch
+  for (const row of inventory.workers) {
     if (
-      result.runId !== id ||
-      !Array.isArray(result.tasks) ||
-      result.count !== result.tasks.length
+      !row.dispatchId ||
+      ids.has(row.dispatchId) ||
+      assignments.has(row.taskId) ||
+      !settled(row, dir, task, dispatch)
     ) {
       return false
     }
-    for (const row of result.tasks) {
-      if (!['completed', 'failed'].includes(row.status)) {
-        return false
-      }
-      if (row.id === task) {
-        matched = true
-      }
+    ids.add(row.dispatchId)
+    assignments.add(row.taskId)
+    const entry = tasks.get(row.taskId)
+    if (
+      !entry ||
+      entry.run !== row.runId ||
+      (entry.dispatch && entry.dispatch !== row.dispatchId) ||
+      (row.server && entry.status !== row.dispatchStatus)
+    ) {
+      return false
+    }
+    if (row.dispatchId === dispatch && row.taskId === task) {
+      matched = true
     }
   }
   return matched
@@ -98,7 +173,7 @@ export function prepareRecovery({ docker, orca, id, dir, values }) {
   }
   let idle
   try {
-    idle = verifyIdle(orca, task, dispatch)
+    idle = verifyIdle(orca, dir, task, dispatch)
   } catch {
     // Inventory errors can contain private task details.
   }

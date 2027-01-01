@@ -16,12 +16,11 @@ export function egressBlocker(docker, settings) {
   }
 }
 
-function inspectRelay(docker, id, policySha256) {
+function inspectRelay(docker, egress) {
+  const { relayId: id, policySha256, port, ingressIp } = egress
   const test = JSON.stringify([
-    'CMD',
-    '/usr/local/bin/orca-egress-check',
-    '--policy-sha256',
-    policySha256
+    'CMD-SHELL',
+    `/usr/local/bin/orca-egress-check --policy-sha256 ${policySha256}`
   ])
   // Avoid requesting proxy configuration, environment variables or health logs.
   const fields = [
@@ -35,6 +34,9 @@ function inspectRelay(docker, id, policySha256) {
     'len .Mounts',
     `index .Config.Labels "${PROJECT}"`,
     'json .NetworkSettings.Ports',
+    'json .HostConfig.PortBindings',
+    'index .Config.Labels "orca.worker.ingress"',
+    'json .NetworkSettings.Networks',
     'len .NetworkSettings.Networks',
     'eq .Config.User "node"',
     'eq (json .Config.Entrypoint) "[\\"/usr/local/bin/orca-egress-check\\"]"',
@@ -61,6 +63,9 @@ function inspectRelay(docker, id, policySha256) {
     mounts,
     project,
     rawPorts,
+    fixedPorts,
+    ingress,
+    rawNetworks,
     interfaces,
     user,
     entry,
@@ -69,9 +74,14 @@ function inspectRelay(docker, id, policySha256) {
     noExtraCaps,
     noRestart
   ] = output.split('\n')
+  const endpoints = Object.values(JSON.parse(rawNetworks))
+  const uplink = endpoints.find((endpoint) => endpoint.NetworkID === egress.uplinkId)
   const ports = JSON.parse(rawPorts)
   const bindings = ports['6768/tcp']
   if (
+    ingress !== ingressIp ||
+    uplink?.Gateway !== ingressIp ||
+    uplink?.IPAddress !== egress.outsideIp ||
     container !== id ||
     state !== 'running' ||
     health !== 'healthy' ||
@@ -89,12 +99,42 @@ function inspectRelay(docker, id, policySha256) {
     Object.values(ports).filter(Boolean).length !== 1 ||
     bindings?.length !== 1 ||
     bindings[0].HostIp !== '127.0.0.1' ||
-    !/^[1-9]\d{0,4}$/.test(bindings[0].HostPort) ||
-    Number(bindings[0].HostPort) > 65535
+    bindings[0].HostPort !== String(port) ||
+    JSON.stringify(JSON.parse(fixedPorts)['6768/tcp']) !== JSON.stringify(bindings)
   ) {
     throw new Error('Expected a healthy, immutable project relay with one loopback binding.')
   }
   return { image, project, port: bindings[0].HostPort }
+}
+
+function checkUplink(docker, egress, project) {
+  const { uplinkId, networkId, ingressIp, outsideIp, port } = egress
+  if (
+    !ID.test(uplinkId) ||
+    uplinkId === networkId ||
+    !isIPv4(ingressIp) ||
+    !isIPv4(outsideIp) ||
+    !Number.isInteger(port) ||
+    port < 1024 ||
+    port > 65535
+  ) {
+    throw new Error('Pin a second bridge, relay addresses and a fixed loopback port.')
+  }
+  const [uplink] = JSON.parse(docker(['network', 'inspect', uplinkId]).stdout)
+  if (
+    uplink.Id !== uplinkId ||
+    uplink.Driver !== 'bridge' ||
+    uplink.Scope !== 'local' ||
+    uplink.Internal !== false ||
+    uplink.EnableIPv6 !== false ||
+    uplink.Labels?.[PROJECT] !== project ||
+    uplink.IPAM?.Config?.length !== 1 ||
+    uplink.IPAM.Config[0].Gateway !== ingressIp ||
+    !uplink.Containers?.[egress.relayId] ||
+    Object.keys(uplink.Containers).length !== 1
+  ) {
+    throw new Error('Expected a dedicated second bridge with the approved ingress gateway.')
+  }
 }
 
 function checkAttachment(network, worker, workerIp) {
@@ -149,7 +189,9 @@ export function requireNetwork(docker, settings, worker) {
     checkAttachment(network, worker, workerIp)
   }
   const address = network.Containers[relayId].IPv4Address.split('/')[0]
-  const relay = inspectRelay(docker, relayId, policySha256)
+  const egress = settings.policy.egress
+  checkUplink(docker, egress, settings.project)
+  const relay = inspectRelay(docker, egress)
   if (address !== relayIp || relay.image !== relayImageId || relay.project !== settings.project) {
     throw new Error('Unverified project relay.')
   }

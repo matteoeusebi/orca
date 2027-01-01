@@ -21,6 +21,7 @@ import {
 } from './worker-project.mjs'
 import { egressBlocker, requireNetwork } from './worker-network.mjs'
 import { APPROVAL, withWorkerSlot } from './worker-slot.mjs'
+import { recordPairing, resumeWorker, verifyPairing } from './worker-pairing.mjs'
 import { prepareRecovery } from './worker-recovery.mjs'
 
 const ROOT = '/home/node/project'
@@ -221,6 +222,7 @@ function create(docker, project, recovery) {
     writeFileSync(join(dir, 'environment'), environment)
     const { repo } = orca(['repo', 'add', '--environment', environment, '--path', ROOT])
     writeFileSync(join(dir, 'repo'), repo.id)
+    recordPairing(orca, dir, environment, network.port)
     return { id, project, container, environment, repo: repo.id, branch }
   } catch (error) {
     try {
@@ -253,7 +255,7 @@ function verifyWorkerNetwork(docker, info, read, command, agent) {
   if (approval !== undefined) {
     const settings = verifyOperation(DIR, read('project'), cli, command, agent, approval)
     if (command === 'start' || command === 'resume') {
-      requireNetwork(docker, settings, info)
+      return requireNetwork(docker, settings, info)
     }
   } else if (command === 'start' || command === 'resume') {
     throw new Error('Cannot start or resume a worker without verified network isolation.')
@@ -281,14 +283,21 @@ function operateLocked(docker, command, id, values, dir) {
     throw new Error(`Expected worker state ${expected}, found ${info.State.Status}.`)
   }
   const environment = read('environment')
-  verifyWorkerNetwork(docker, info, read, command, values.agent)
-  if (command === 'suspend' || command === 'resume') {
-    docker([command === 'suspend' ? 'pause' : 'unpause', container])
+  const network = verifyWorkerNetwork(docker, info, read, command, values.agent)
+  if (command === 'suspend') {
+    docker(['pause', container])
     return { id, command }
   }
   const saved = orca(['environment', 'show', '--environment', environment]).environment
   if (saved.id !== environment || saved.name !== `orca-worker-${id}`) {
     throw new Error('Pairing ownership mismatch.')
+  }
+  if (network) {
+    const runtime = verifyPairing(dir, saved, network.port)
+    if (command === 'resume') {
+      resumeWorker(docker, orca, container, environment, runtime)
+      return { id, command }
+    }
   }
   if (command === 'recover') {
     if (values.from || values.task || values.agent) {
@@ -408,6 +417,7 @@ function operateLocked(docker, command, id, values, dir) {
   }
   orca(['environment', 'rm', '--environment', environment])
   docker(['rm', '-f', container])
+  writeFileSync(join(dir, 'removed'), container, { flag: 'wx' })
   return { id, backup }
 }
 

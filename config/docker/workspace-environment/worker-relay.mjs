@@ -48,7 +48,13 @@ function serve() {
   })
   proxy.on('connect', (req, client, head) => {
     const ip = rules.get(req.url)
-    if (client.remoteAddress !== workerIp || !ip || req.headers.host !== req.url) {
+    const authority = req.headers.host
+    if (
+      client.remoteAddress !== workerIp ||
+      !ip ||
+      req.headersDistinct.host?.length !== 1 ||
+      (authority !== req.url && `${authority}:443` !== req.url)
+    ) {
       client.on('error', () => client.destroy())
       client.end(`${forbidden}X-Policy: ${digest}\r\n\r\n`)
       return
