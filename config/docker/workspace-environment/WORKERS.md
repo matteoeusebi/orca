@@ -58,6 +58,7 @@ Keep the coordinator, approvals, receipts and bundles separate for each project.
       "branch": "main",
       "enabled": false,
       "agent": null,
+      "codexSandbox": null,
       "size": "small",
       "cliSha256": "<approved CLI digest>",
       "runtimeSha256": "<approved release digest>",
@@ -104,6 +105,17 @@ and validate again. Use the same profile for the commands below. The launcher ch
 the transferred bytes before extraction and binds the container to its configuration.
 Changing the configuration blocks start, resume and recovery under the changed settings.
 Keep the original CLI and coordinator available to save work before rotating approvals.
+
+For new Codex workers keep `codexSandbox` null until the runtime and image have been
+reviewed for `workspace-write`. Any other value than `"workspace-write"` blocks validation.
+Use a pinned release built with this worker policy. The launcher opts in only the new
+Codex container. A runtime advertising `orchestration.dockerCodexSandbox.v1` there
+accepts only a fresh top-level Codex terminal with setup skipped. It discards inherited
+CLI overrides, extra arguments and session defaults, including model and effort settings.
+It uses `--sandbox workspace-write --ask-for-approval never` with
+`sandbox_workspace_write.network_access=false`. Commands cannot request escalation.
+This keeps the command sandbox separate from the agent's own connection to the relay.
+Existing bot defaults remain unchanged. Review Claude's launch permissions separately.
 
 ## Require a restricted network
 
@@ -211,12 +223,22 @@ mapped to that range. The gateway is the source seen for loopback connections.
    on the same address. Remove only the test resources after saving the results.
    For deployment replace the example bridge addresses with reviewed private addresses
    and verify ingress and routing again.
-5. Approve only exact lowercase hostnames with individually reviewed, dedicated
-   public IPv4 pins on TCP 443. The proxy uses no DNS and checks CONNECT authority
-   and Host. It tunnels bytes and cannot enforce TLS server name, account, URL or
-   payload. A shared IP can serve multiple tenants. If address-level restriction
-   is insufficient, keep the profile disabled. Rebuild and review when pins change.
+5. Require independent evidence of stable, exclusive provider addresses on TCP 443.
+   Record `exclusiveIpReviewed: true` alongside each public `host` and `ip` only after
+   this review. A declaration cannot verify exclusivity by itself. Shared or uncertain
+   addresses keep the profile disabled. Duplicate pins are rejected even in fixtures.
+   The launcher requires a reviewed relay with the `exclusive-ip-v1` policy label.
+   Rebuild and review when pins or policy change.
+
+   The proxy checks CONNECT authority and Host and tunnels bytes to a fixed address
+   without DNS or TLS interception. TLS preread in HAProxy or NGINX can check a visible
+   ClientHello name. Encrypted ClientHello can obscure it, and even a matching name
+   cannot constrain the encrypted HTTP authority, account, path or payload. A shared
+   endpoint therefore remains unsuitable. Consider an independently verified exclusive
+   provider endpoint or separately review an application gateway that exposes only
+   the required operations. No such gateway is included.
    Validate the client’s proxy behavior and pairing path separately before any login.
+
 6. Have an independent reviewer match the project label, immutable image, container,
    network, addresses, CLI, runtime, bundle and policy hashes. Record evidence privately
    and resolve outstanding queue or capacity questions. Only with separate authorization
@@ -230,6 +252,14 @@ From this directory on the coordinator server, run `./docker-worker.mjs create e
 Keep the JSON receipt. Use its `id` as `$id` and its full container ID as `$container`.
 Orca pairs through the relay’s loopback binding and registers the clone with a new remote repo ID.
 Git origin is a local bundle. No GitHub token, host agent credentials or host mounts are passed.
+
+Before any Codex sign-in run `./docker-worker.mjs check-sandbox "$id"`. This checks
+the actual Codex Linux sandbox by running a harmless command in the container, then
+requires the original reachable runtime to advertise the policy. Start repeats both
+checks before querying login status or recording a task. A missing capability, timeout
+or a failure to create a bubblewrap namespace blocks dispatch. Keep the profile
+disabled until a compatible reviewed runtime and host can pass with the same container
+restrictions. Never grant extra capabilities, disable sandboxing or bypass the launcher.
 
 An operator signs in inside that one container with a distinct, least-privilege account
 (e.g. `docker --context rootless exec -it "$container" codex login --device-auth`).
@@ -273,6 +303,13 @@ paired environment with `status` and requires the same reachable runtime. On fai
 attempts to pause again and reports any rollback failure. Receipts predating these pins
 require manual reconciliation. Do not edit them to force a resume.
 
+Replacing a relay or changing the approved configuration during a pause can prevent
+resume. A paused container cannot export a new checkpoint. Leave it paused and retain
+the original receipts. Reconcile ownership, queued work and the original network with
+an authorized operator before any unpause. If only a saved checkpoint is available,
+verify its independent hash, clone the reviewed branch into a fresh isolated directory
+and run `git fsck --strict`. This recovers committed Git content only.
+
 While the worker is running, quiesce writers and commit all branches. Run
 `./docker-worker.mjs checkpoint "$id"` to save a new private bundle without removing the
 worker. Keep the receipt and SHA-256 separately. Review the saved history before reuse.
@@ -290,8 +327,12 @@ separately. Never save a home, login, runtime profile or pending queue as recove
    lock a scheduler. Local workers must have released terminals. A paired worker has
    no local terminal state. Its server, dispatch, Run, task and final outcome must agree
    with the source receipt and the coordinator. Historical paired rows need matching
-   replacement or removal receipts. Unknown histories, re-pairing, duplicate assignments
-   or contradictory outcomes require manual reconciliation. A rejected launch without
+   replacement or removal receipts. A historical `server.repaired` row after normal
+   destruction needs one receipt for that environment, the same task and dispatch,
+   and a `removed` marker containing the exact original container ID. A simultaneous
+   replacement marker, a repaired source, duplicate assignments, unknown histories
+   or contradictory outcomes require manual reconciliation. Use a new task for each
+   authorized attempt. A rejected launch without
    a confirmed dispatch retains its task marker to prevent an ambiguous retry.
    Stop for manual reconciliation if the original coordinator is unavailable.
 3. For an unused worker without checkpoints, supply the approved project bundle digest.
@@ -318,3 +359,16 @@ Inspect a leftover lock or replacement manually. Never discard an ambiguous rece
 Check the new ID, repo and commit before directing anything at it. Obtain explicit owner
 approval for a dedicated interactive sign-in in that container. Update any owner-side
 references to the new receipt separately. Recovery never starts a task or retries a dispatch.
+
+### Offline regression
+
+Use the isolated fixture above, fake orchestration inventories and a new private
+coordinator. Reject any dispatch. Complete one synthetic record and run normal
+`destroy --saved`. Retain the closed pairing row and all receipts. Twice on that same
+profile, create a worker, commit a different result on a branch with a tag, settle a
+fresh synthetic task, checkpoint, then stop only that worker. Recover to a new ID and
+compare the commit, tag, result and checkpoint digest. Require `loginRequired` and
+the original container still exited. Settle a separate synthetic task on the replacement,
+destroy it, mark its inventory row repaired and confirm repeat recovery is refused.
+The receipt regression in `config/scripts/workspace/docker-worker-recovery.test.mjs`
+also checks conflicting and duplicate evidence without Docker.

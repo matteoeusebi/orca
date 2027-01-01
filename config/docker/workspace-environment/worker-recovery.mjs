@@ -3,23 +3,33 @@ import { join } from 'node:path'
 
 const SHA256 = /^[a-f0-9]{64}$/
 
-function historicalReceipt(dir, row) {
+function pairedReceipt(dir, row, current) {
   const parent = join(dir, '..')
-  return readdirSync(parent).some((id) => {
-    if (!/^[a-f0-9-]{36}$/.test(id)) {
-      return false
-    }
+  const matches = readdirSync(parent).filter((id) => {
     const path = join(parent, id)
-    if (!existsSync(join(path, 'replacement')) && !existsSync(join(path, 'removed'))) {
+    if (!/^[a-f0-9-]{36}$/.test(id) || !existsSync(join(path, 'environment'))) {
       return false
     }
-    const read = (key) => readFileSync(join(path, key), 'utf8')
-    return (
-      read('environment') === row.server.environmentId &&
-      read('task') === row.taskId &&
-      read('dispatch') === row.dispatchId
-    )
+    return readFileSync(join(path, 'environment'), 'utf8') === row.server.environmentId
   })
+  if (matches.length !== 1) {
+    return false
+  }
+  const path = join(parent, matches[0])
+  if (current || path === dir) {
+    return current && path === dir && !row.server.repaired
+  }
+  const read = (key) => readFileSync(join(path, key), 'utf8')
+  if (read('task') !== row.taskId || read('dispatch') !== row.dispatchId) {
+    return false
+  }
+  const removed = existsSync(join(path, 'removed'))
+  const replaced = existsSync(join(path, 'replacement'))
+  if (removed) {
+    const container = read('container')
+    return !replaced && SHA256.test(container) && read('removed') === container
+  }
+  return !row.server.repaired && replaced && /^[a-f0-9-]{36}$/.test(read('replacement'))
 }
 
 function settled(row, dir, task, dispatch) {
@@ -27,22 +37,19 @@ function settled(row, dir, task, dispatch) {
     return false
   }
   if (!row.server) {
-    return row.terminalState === 'released'
+    return row.terminalState === 'released' && row.dispatchId !== dispatch && row.taskId !== task
   }
   // Paired rows report no terminal. Bind their final dispatch to a known exited or retired worker.
   if (
     row.terminalState !== null ||
-    row.server.repaired ||
+    (row.server.repaired !== undefined && row.server.repaired !== true) ||
     !row.server.environmentId ||
     !Number.isFinite(Date.parse(row.server.asOf)) ||
     row.dispatchStatus !== (row.workerState === 'succeeded' ? 'completed' : 'failed')
   ) {
     return false
   }
-  if (row.dispatchId === dispatch && row.taskId === task) {
-    return row.server.environmentId === readFileSync(join(dir, 'environment'), 'utf8')
-  }
-  return historicalReceipt(dir, row)
+  return pairedReceipt(dir, row, row.dispatchId === dispatch && row.taskId === task)
 }
 
 function incomplete(result) {
@@ -105,18 +112,23 @@ function verifyIdle(orca, dir, task, dispatch) {
     return false
   }
   const ids = new Set()
+  const environments = new Set()
   const assignments = new Set()
   let matched = !dispatch
   for (const row of inventory.workers) {
     if (
       !row.dispatchId ||
       ids.has(row.dispatchId) ||
+      (row.server && environments.has(row.server.environmentId)) ||
       assignments.has(row.taskId) ||
       !settled(row, dir, task, dispatch)
     ) {
       return false
     }
     ids.add(row.dispatchId)
+    if (row.server) {
+      environments.add(row.server.environmentId)
+    }
     assignments.add(row.taskId)
     const entry = tasks.get(row.taskId)
     if (
@@ -137,6 +149,7 @@ function verifyIdle(orca, dir, task, dispatch) {
 export function prepareRecovery({ docker, orca, id, dir, values }) {
   const label = `orca.worker.replaces=${id}`
   if (
+    existsSync(join(dir, 'removed')) ||
     existsSync(join(dir, 'replacement')) ||
     docker(['ps', '-aq', '--filter', `label=${label}`]).stdout
   ) {

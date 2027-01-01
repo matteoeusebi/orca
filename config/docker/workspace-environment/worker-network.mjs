@@ -36,6 +36,7 @@ function inspectRelay(docker, egress) {
     'json .NetworkSettings.Ports',
     'json .HostConfig.PortBindings',
     'index .Config.Labels "orca.worker.ingress"',
+    'index .Config.Labels "orca.worker.policy"',
     'json .NetworkSettings.Networks',
     'len .NetworkSettings.Networks',
     'eq .Config.User "node"',
@@ -65,6 +66,7 @@ function inspectRelay(docker, egress) {
     rawPorts,
     fixedPorts,
     ingress,
+    policyVersion,
     rawNetworks,
     interfaces,
     user,
@@ -79,6 +81,7 @@ function inspectRelay(docker, egress) {
   const ports = JSON.parse(rawPorts)
   const bindings = ports['6768/tcp']
   if (
+    policyVersion !== 'exclusive-ip-v1' ||
     ingress !== ingressIp ||
     uplink?.Gateway !== ingressIp ||
     uplink?.IPAddress !== egress.outsideIp ||

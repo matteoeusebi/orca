@@ -21,7 +21,12 @@ import {
 } from './worker-project.mjs'
 import { egressBlocker, requireNetwork } from './worker-network.mjs'
 import { APPROVAL, withWorkerSlot } from './worker-slot.mjs'
-import { recordPairing, resumeWorker, verifyPairing } from './worker-pairing.mjs'
+import {
+  recordPairing,
+  resumeWorker,
+  verifyPairing,
+  requireCodexSandbox
+} from './worker-pairing.mjs'
 import { prepareRecovery } from './worker-recovery.mjs'
 
 const ROOT = '/home/node/project'
@@ -130,6 +135,9 @@ function create(docker, project, recovery) {
     ...network.args,
     '-e',
     'ORCA_BACKGROUND_LAUNCH=1',
+    ...(policy?.agent === 'codex'
+      ? ['-e', 'ORCA_DOCKER_WORKER_CODEX_SANDBOX=workspace-write']
+      : []),
     '-e',
     'ORCA_USER_DATA=/home/node/.orca',
     '--entrypoint',
@@ -262,9 +270,7 @@ function verifyWorkerNetwork(docker, info, read, command, agent) {
   }
 }
 
-function operateLocked(docker, command, id, values, dir) {
-  const read = (key) => readFileSync(join(dir, key), 'utf8')
-  const container = read('container')
+function inspectWorker(docker, command, id, container) {
   const [info] = JSON.parse(docker(['container', 'inspect', container]).stdout)
   if (
     info.Id !== container ||
@@ -282,8 +288,22 @@ function operateLocked(docker, command, id, values, dir) {
     }
     throw new Error(`Expected worker state ${expected}, found ${info.State.Status}.`)
   }
+  return info
+}
+
+function operateLocked(docker, command, id, values, dir) {
+  const read = (key) => readFileSync(join(dir, key), 'utf8')
+  const container = read('container')
+  const info = inspectWorker(docker, command, id, container)
   const environment = read('environment')
-  const network = verifyWorkerNetwork(docker, info, read, command, values.agent)
+  const checkSandbox = command === 'check-sandbox'
+  const network = verifyWorkerNetwork(
+    docker,
+    info,
+    read,
+    checkSandbox ? 'start' : command,
+    checkSandbox ? 'codex' : values.agent
+  )
   if (command === 'suspend') {
     docker(['pause', container])
     return { id, command }
@@ -294,6 +314,12 @@ function operateLocked(docker, command, id, values, dir) {
   }
   if (network) {
     const runtime = verifyPairing(dir, saved, network.port)
+    if (checkSandbox || (command === 'start' && values.agent === 'codex')) {
+      requireCodexSandbox(docker, orca, container, environment, runtime)
+      if (checkSandbox) {
+        return { id, command }
+      }
+    }
     if (command === 'resume') {
       resumeWorker(docker, orca, container, environment, runtime)
       return { id, command }
@@ -439,7 +465,7 @@ try {
   })
   if ((!cli && positionals[0] !== 'validate') || positionals.length !== 2) {
     throw new Error(
-      'Set ORCA_CLI_COMMAND and pass validate|create <project> or start|suspend|resume|checkpoint|recover|destroy <uuid>.'
+      'Set ORCA_CLI_COMMAND and pass validate|create <project> or check-sandbox|start|suspend|resume|checkpoint|recover|destroy <uuid>.'
     )
   }
   const [command, key] = positionals

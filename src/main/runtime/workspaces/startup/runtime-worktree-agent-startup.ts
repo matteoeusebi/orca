@@ -1,3 +1,7 @@
+import {
+  dockerCodexSandbox,
+  sandboxedCodexInputs
+} from '../../orchestration/workers/launch/docker-worker-sandbox'
 import { prepareWorktreeModelStartupInputs } from './runtime-worktree-model-startup'
 import { withAntigravityAgentViewOnStart } from '../../../antigravity/orca-home/antigravity-cli-settings'
 import { isWslShellName } from '../../../../shared/shell/launch/local-windows-terminal-runtime'
@@ -221,7 +225,10 @@ export async function buildWorktreeStartupForAgent(
     cwd: repo.path,
     isWsl: !(launchRuntime instanceof Error) && isWslShellName(launchRuntime.pty.shellOverride)
   })
-  const planInputs = prepared.inputs
+  const planInputs =
+    dockerCodexSandbox && agent === 'codex'
+      ? sandboxedCodexInputs(prepared.inputs)
+      : prepared.inputs
   const prompt = environment.prompt ?? ''
   let startupPlan: ReturnType<typeof buildAgentStartupPlan>
   if (environment.onPromptCarry && !environment.forceLine) {

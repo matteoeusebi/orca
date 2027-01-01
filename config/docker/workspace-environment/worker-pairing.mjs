@@ -24,13 +24,13 @@ function liveRuntime(orca, environment) {
   ) {
     throw new Error('Paired worker is unreachable.')
   }
-  return result.runtime.runtimeId
+  return result.runtime
 }
 
 export function recordPairing(orca, dir, environment, port) {
   const saved = orca(['environment', 'show', '--environment', environment]).environment
   const revision = pairing(saved, port)
-  const runtime = liveRuntime(orca, environment)
+  const runtime = liveRuntime(orca, environment).runtimeId
   writeFileSync(join(dir, 'pairing'), JSON.stringify({ port, revision, runtime }), { flag: 'wx' })
 }
 
@@ -45,7 +45,7 @@ export function verifyPairing(dir, saved, port) {
 export function resumeWorker(docker, orca, container, environment, expected) {
   docker(['unpause', container])
   try {
-    if (liveRuntime(orca, environment) !== expected) {
+    if (liveRuntime(orca, environment).runtimeId !== expected) {
       throw new Error('Unexpected runtime identity.')
     }
   } catch {
@@ -55,5 +55,40 @@ export function resumeWorker(docker, orca, container, environment, expected) {
         ? 'Paired runtime check failed. Worker paused again.'
         : 'Paired runtime check failed and pause failed. Inspect the worker immediately.'
     )
+  }
+}
+
+export function requireCodexSandbox(docker, orca, container, environment, expected) {
+  const probe = docker(
+    [
+      'exec',
+      '-w',
+      '/home/node/project',
+      container,
+      'timeout',
+      '10',
+      'codex',
+      'sandbox',
+      'linux',
+      '-c',
+      'sandbox_mode="workspace-write"',
+      '-c',
+      'sandbox_workspace_write.network_access=false',
+      '--',
+      '/bin/echo',
+      'sandbox-ready'
+    ],
+    { allowFailure: true }
+  )
+  if (probe.code !== 0 || probe.stdout !== 'sandbox-ready') {
+    throw new Error('Codex workspace sandbox unavailable. Refusing dispatch.')
+  }
+  const runtime = liveRuntime(orca, environment)
+  if (
+    runtime.runtimeId !== expected ||
+    !Array.isArray(runtime.capabilities) ||
+    !runtime.capabilities.includes('orchestration.dockerCodexSandbox.v1')
+  ) {
+    throw new Error('Paired runtime does not enforce the Codex worker sandbox.')
   }
 }

@@ -45,10 +45,15 @@ export function relayRules(policy) {
     throw new Error('Invalid project or relay addresses.')
   }
   const rules = new Map()
+  const addresses = new Set()
   for (const destination of destinations) {
     const { host, ip } = destination
-    if (Object.keys(destination).length !== 2) {
-      throw new Error('Expected only host and ip.')
+    if (
+      fixture
+        ? Object.keys(destination).length !== 2
+        : Object.keys(destination).length !== 3 || destination.exclusiveIpReviewed !== true
+    ) {
+      throw new Error('Public destinations require independent confirmation of exclusive IP use.')
     }
     if (
       typeof host !== 'string' ||
@@ -62,9 +67,10 @@ export function relayRules(policy) {
     }
     const valid =
       fixture === host.endsWith('.test') && (fixture ? documentationAddress(ip) : publicAddress(ip))
-    if (!valid || rules.has(`${host}:443`)) {
+    if (!valid || addresses.has(ip) || rules.has(`${host}:443`)) {
       throw new Error('Invalid or duplicate relay destination.')
     }
+    addresses.add(ip)
     rules.set(`${host}:443`, ip)
   }
   return rules

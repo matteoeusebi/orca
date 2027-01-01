@@ -38,6 +38,8 @@ const container = docker([
   `orca.worker.project=${policy.project}`,
   '--label',
   `orca.worker.ingress=${policy.ingressIp}`,
+  '--label',
+  'orca.worker.policy=exclusive-ip-v1',
   '--health-cmd',
   `/usr/local/bin/orca-egress-check --policy-sha256 ${digest}`,
   '--health-interval=10s',

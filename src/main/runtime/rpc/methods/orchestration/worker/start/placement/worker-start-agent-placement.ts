@@ -28,6 +28,7 @@ import {
   type OrchestrationWorkerLaunchReceipt
 } from '../launch/worker-launch-preferences'
 import { appliedSavedArguments } from '../launch/worker-saved-arguments'
+import { dockerCodexSandbox } from '../../../../../../orchestration/workers/launch/docker-worker-sandbox'
 import { recordWorkerLaunchObservation } from '../../../../../../orchestration/workers/launch/worker-launch-observation'
 import { resolveWorkerPlacementStartupPrompt } from '../launch/windows-worker-startup-prompt'
 
@@ -96,6 +97,18 @@ export const EXISTING_WORKTREE_SETUP: WorkerSetupReceipt = {
 export async function placeWorkerAgent(
   args: WorkerAgentPlacementArgs
 ): Promise<WorkerAgentPlacement> {
+  if (
+    dockerCodexSandbox &&
+    (args.agent !== 'codex' ||
+      !args.creationTarget ||
+      args.mode.mode !== 'terminal' ||
+      args.requestedWorktree !== 'new-top-level' ||
+      args.params.setup !== 'skip' ||
+      args.params.terminal ||
+      args.followUp)
+  ) {
+    throw new Error('Sandboxed Codex needs a fresh top-level terminal worker.')
+  }
   const existing = args.creationTarget ? undefined : requirePlacement(args.resolvedWorktree)
   if (existing && args.params.terminal) {
     args.effects.push({
@@ -189,6 +202,9 @@ async function launchWorkerAgent(
           })
         },
         createWorktree: async ({ startupAgent, promisedAgentChat, onWorkspaceCreated }) => {
+          if (dockerCodexSandbox && startupAgent !== 'codex') {
+            throw new Error('A sandboxed terminal is required.')
+          }
           const target = requirePlacement(args.creationTarget)
           sameNameWorker = await findEarlierSameNameWorker(args.runtime, args.db, {
             dispatchId: args.dispatchId,
@@ -217,6 +233,9 @@ async function launchWorkerAgent(
             ...(onStartupPromptCarry ? { onStartupPromptCarry } : {}),
             effects: args.effects
           })
+          if (dockerCodexSandbox && !created.terminalHandle) {
+            throw new Error('Sandboxed startup terminal missing. Refusing fallback launch.')
+          }
           return {
             worktreeId: created.worktree.id,
             startupTerminalHandle: created.terminalHandle,
